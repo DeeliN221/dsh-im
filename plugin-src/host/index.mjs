@@ -30,6 +30,7 @@ import { deliverySwitchesOff } from '../../src/channels/shared/delivery-sync-set
 import { getDeliverySyncSettingsStore } from '../../src/channels/shared/delivery-sync-settings-store.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
+import { rootContext } from './root-context.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -261,7 +262,7 @@ export function createImHostPlugin(internals = {}) {
       try {
         startSessionSync(ctx, deliveryService, {
           logger,
-          inputScope: ctx.root ?? ctx,
+          inputScope: rootContext(ctx),
           config,
         });
         installDsBotQuestionSync(ctx, deliveryService, { logger });
