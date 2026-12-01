@@ -1359,11 +1359,24 @@ export class HarnessClient {
     return sameWorkspacePath(workspace, this.#ungroupedWorkspace);
   }
 
+  /**
+   * Read the Workspace the Host already registers for a directory, without
+   * creating one. Paths compare by canonical directory, because a bot workspace
+   * can be a symlink spelling of the registered Workspace path.
+   */
+  async registeredWorkspaceId(workspace, rpcOptions = {}) {
+    const { items } = await this.rpc('workspace.list', {}, 30_000, rpcOptions);
+    for (const item of Array.isArray(items) ? items : []) {
+      if (item === null || typeof item?.workspaceId !== 'string') continue;
+      if (await sameWorkspacePath(item.path, workspace)) return item.workspaceId;
+    }
+    return undefined;
+  }
+
   async workspaceId(options = {}) {
     const { workspace = this.#workspace, ...rpcOptions } = options;
-    const { items } = await this.rpc('workspace.list', {}, 30_000, rpcOptions);
-    const existing = items.find((item) => item.path === workspace);
-    if (existing) return existing.workspaceId;
+    const existing = await this.registeredWorkspaceId(workspace, rpcOptions);
+    if (existing !== undefined) return existing;
     const created = await this.rpc('workspace.create', { path: workspace }, 30_000, rpcOptions);
     return created.workspace.workspaceId;
   }
@@ -1382,9 +1395,18 @@ export class HarnessClient {
     const ungrouped = await this.isUngroupedWorkspace(workspace);
     if (ungrouped) await mkdir(workspace, { recursive: true });
     await this.ensureRunning(rpcOptions);
-    const payload = ungrouped
-      ? { cwd: workspace }
-      : { workspaceId: await this.workspaceId(rpcOptions) };
+    // The reserved IM directory normally creates sessions by cwd so they stay
+    // outside every project group. When the Host already registers a Workspace
+    // for that directory, name that Workspace so session.create attaches the new
+    // session to it. Never create a group implicitly here; an unregistered
+    // default directory keeps the historical ungrouped behavior.
+    let payload;
+    if (ungrouped) {
+      const registered = await this.registeredWorkspaceId(workspace, rpcOptions);
+      payload = registered === undefined ? { cwd: workspace } : { workspaceId: registered };
+    } else {
+      payload = { workspaceId: await this.workspaceId(rpcOptions) };
+    }
     const agentPreset = requestedPreset !== undefined ? requestedPreset : this.#agentPreset;
     if (agentPreset != null) payload.agentPreset = agentPreset;
     // The caller may name the Session: it then knows the identity before the
