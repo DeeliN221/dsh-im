@@ -73,7 +73,9 @@ test('default and symlink sessions stay ungrouped; a selected project keeps norm
   await client.createSession();
   await client.createSession({ workspace: alias, agentPreset: 'custom' });
   assert.deepEqual(calls, [
+    { method: 'workspace.list', payload: {} },
     { method: 'session.create', payload: { cwd: workspace } },
+    { method: 'workspace.list', payload: {} },
     { method: 'session.create', payload: { cwd: alias, agentPreset: 'custom' } },
   ]);
   calls.length = 0;
@@ -89,7 +91,33 @@ test('default and symlink sessions stay ungrouped; a selected project keeps norm
   await rm(workspace, { recursive: true });
   await client.createSession({ workspace });
   assert.equal((await stat(workspace)).isDirectory(), true);
-  assert.deepEqual(calls, [{ method: 'session.create', payload: { cwd: workspace } }]);
+  assert.deepEqual(calls, [
+    { method: 'workspace.list', payload: {} },
+    { method: 'session.create', payload: { cwd: workspace } },
+  ]);
+});
+
+test('a registered default directory groups new sessions into that workspace', async (t) => {
+  const { root, workspace, client } = await fixture(t);
+  const alias = join(root, 'alias');
+  if (!await symlinkOrSkip(t, workspace, alias, 'dir')) return;
+  const calls = [];
+  client.rpc = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method === 'workspace.list') {
+      return { items: [{ workspaceId: 'im', path: workspace, sessionIds: [] }] };
+    }
+    assert.equal(method, 'session.create');
+    return { sessionId: 'session-' + calls.length };
+  };
+  await client.createSession();
+  await client.createSession({ workspace: alias, agentPreset: 'custom' });
+  assert.deepEqual(calls, [
+    { method: 'workspace.list', payload: {} },
+    { method: 'session.create', payload: { workspaceId: 'im' } },
+    { method: 'workspace.list', payload: {} },
+    { method: 'session.create', payload: { workspaceId: 'im', agentPreset: 'custom' } },
+  ]);
 });
 
 test('default session listing merges explicit membership with ungrouped cwd matches only', async (t) => {
