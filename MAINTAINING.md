@@ -25,6 +25,8 @@
 | `src/channels/shared/harness-client.mjs` | `createSession` 在默认 IM 目录先查 Host 已注册的工作区：已注册则用 `workspaceId` 建会话，未注册仍用 `cwd`（未分组）；`workspaceId()` 复用同一查找 | 默认目录已注册为 Host 工作区时，新会话应挂进该工作区而不是一直留在「未分组」 |
 | `test/default-workspace.test.mjs` | 覆盖已注册／未注册默认目录两种建会话路径 | 同上 |
 | `README.md`、`docs/bot-commands.md` | 记录上述行为（`README.en.md` 的英文对应段落尚未补，属已知缺口） | 同上 |
+| `plugin-src/client/session-channel-logos.js` | 标题渠道图标同时识别 Host 新版「外层标题 span + 内层 marquee span」结构；内层只允许单个纯文本节点 | DSH 0.2.3 把标题文字包进内层动画 span，旧适配只认单层纯文本，图标失效后标题退回「渠道名 · 」文字前缀 |
+| `test/browser/session-channel-logos.fixture.js` | 覆盖包裹结构与「包裹内含标记」两种情况（真实 Chromium 校验） | 同上 |
 | `lib/index.js`、`lib/client.js` | 重建产物 | 保持仓库内提交产物与源码一致 |
 | `MAINTAINING.md` | 本文件（上游没有） | fork 模型、补丁清单与发布流程 |
 
