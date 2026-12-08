@@ -44,7 +44,7 @@ import { accessPolicyProvider } from '../../../plugin-src/host/channels/shared/a
 
 const ACCOUNT_JID = '16505550123@s.whatsapp.net';
 const ACCOUNT_LID = '123456789012345@lid';
-const AUTH_DIRECTORY = '7fe8c17e-4fb7-4c5b-a9dc-c36525575dd1';
+const AUTH_DIRECTORY = '00000000-0000-4000-8000-' + '000000000001';
 
 function deferred() {
   let resolve;

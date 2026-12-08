@@ -32,8 +32,19 @@ let expanded = true;
 let editing = false;
 let unsupported = false;
 let productionNames = false;
+let wrapped = false;
+let wrappedMarkup = false;
 let opens = 0;
 let menus = 0;
+const titleClass = () => (productionNames ? '_dsh_title' : '_title_dsh_170');
+function titleContent(row) {
+  const content = editing && row.id === 'weixin'
+    ? h('input', { defaultValue: row.title, 'aria-label': '重命名' })
+    : row.title;
+  if (wrappedMarkup) return h('span', { className: '_travel_dsh_211' }, content, h('em', null, '·'));
+  if (wrapped) return h('span', { className: '_travel_dsh_211' }, content);
+  return content;
+}
 const root = createRoot(document.getElementById('app'));
 function render() {
   root.render(h('div', { className: 'preview' },
@@ -47,8 +58,7 @@ function render() {
         onClick: () => { opens += 1; selected = row.id; render(); },
       },
       h('span', { className: 'status', 'aria-label': '已完成' }, '·'),
-      h('span', { className: productionNames ? '_dsh_title' : '_title_dsh_170', id: `title-${row.id}` },
-        editing && row.id === 'weixin' ? h('input', { defaultValue: row.title, 'aria-label': '重命名' }) : row.title),
+      h('span', { className: titleClass(), id: `title-${row.id}` }, titleContent(row)),
       h('span', { className: 'time' }, '刚刚'),
       h('button', { 'aria-label': `会话操作 ${row.title}`, onClick: (event) => { event.stopPropagation(); menus += 1; } }, '⋯')))
         : null)),
@@ -179,6 +189,32 @@ async function run() {
   render();
   await until(decorated, 'production CSS-module names did not resume');
   checks.push('collapse/expand, detached-node cleanup, production/dev CSS modules, unsupported-structure fallback');
+
+  // Newer Hosts move the title text into one inner marquee span; the adapter
+  // must decorate that structure without rewriting the Host's text node.
+  wrapped = true;
+  render();
+  await until(() => title('weixin')?.firstElementChild?.tagName === 'SPAN', 'wrapped structure did not render');
+  await until(decorated, 'inner marquee span titles were not decorated');
+  const wrappedTitle = title('weixin');
+  const wrappedText = wrappedTitle.firstElementChild;
+  assert(wrappedText?.tagName === 'SPAN' && wrappedText.firstChild?.nodeType === 3, 'fixture lost the inner title span');
+  assert(getComputedStyle(wrappedTitle, '::before').backgroundImage.startsWith('url("data:image/svg+xml,'), 'wrapped logo is not a local SVG');
+  assert(getComputedStyle(wrappedTitle, '::after').content.includes(titles[0]), 'wrapped title or accessible alternative is wrong');
+  assert(wrappedText.textContent === `微信 · ${titles[0]}`, 'inner title text was rewritten');
+  assert(wrappedTitle.getBoundingClientRect().height === 20, 'wrapped title height changed');
+  checks.push('inner marquee span titles');
+  wrappedMarkup = true;
+  render();
+  await until(() => !title('weixin').hasAttribute(mark), 'an inner span holding markup was decorated');
+  wrappedMarkup = false;
+  wrapped = false;
+  render();
+  await until(() => {
+    const plain = title('weixin');
+    return plain?.childNodes.length === 1 && plain.firstChild?.nodeType === 3;
+  }, 'plain structure did not return after the wrapped structure');
+  await until(decorated, 'plain titles did not resume after the wrapped structure');
 
   let titleMutations = 0;
   const observer = new MutationObserver((records) => { titleMutations += records.length; });

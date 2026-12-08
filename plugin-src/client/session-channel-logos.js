@@ -30,6 +30,17 @@ function hasClassPart(element, part) {
   return [...element.classList].some((token) => token.split(/[_-]/u).includes(part));
 }
 
+/**
+ * Whether this single child carries the Host's title text: either the text node
+ * itself, or — since the Host moved the hover marquee onto an inner span — the
+ * one span that wraps that text. Nothing else qualifies.
+ */
+function carriesTitleText(node) {
+  if (node?.nodeType === 3) return true;
+  return node?.nodeType === 1 && node.tagName === 'SPAN'
+    && node.childNodes.length === 1 && node.firstChild.nodeType === 3;
+}
+
 function titleOf(row) {
   if (!row.matches(ROW) || row.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return null;
   let title;
@@ -40,8 +51,9 @@ function titleOf(row) {
     title = heading && [...heading.children].find((child) => child.tagName === 'SPAN' && hasClassPart(child, 'searchResultTitle'));
   }
   // Never cover inline rename inputs, highlighted search markup, or a future
-  // row structure that this adapter does not understand.
-  return title?.childNodes.length === 1 && title.firstChild.nodeType === 3 ? title : null;
+  // row structure that this adapter does not understand. The text may sit
+  // directly in the title span or in the marquee span the Host wraps it in.
+  return title?.childNodes.length === 1 && carriesTitleText(title.firstChild) ? title : null;
 }
 
 /** Serialize the existing, static SVG glyphs without mounting React nodes. */
