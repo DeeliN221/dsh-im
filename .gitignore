@@ -1,4 +1,6 @@
 node_modules/
+/lib/
+/pnpm-lock.yaml
 .wrangler/
 coverage/
 .env
