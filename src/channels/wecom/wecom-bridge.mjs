@@ -1213,9 +1213,15 @@ export class WecomHarnessBridge {
     }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
-      eligible: () => isNativeWecomText(frame) && !hasReplyReference(commandMessage)
+      eligible: () => (isNativeWecomText(frame)
+          || hasInboundImages(commandMessage) || hasInboundFiles(commandMessage))
+        && !hasReplyReference(commandMessage)
         && !parseWecomMenu(commandText) && !this.#cardFrames.has(frame)
         && canAutomaticallySteer(this.#accessPolicy, conversationType, senderId),
+      steerMedia: () => ({
+        images: commandMessage.images ?? [],
+        files: commandMessage.files ?? [],
+      }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,

@@ -796,8 +796,9 @@ export class QqHarnessBridge {
     }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
-      eligible: () => addressed && menuTextOnly && !explicitMenu && !numericMenu
+      eligible: () => addressed && !explicitMenu && !numericMenu
         && canAutomaticallySteer(this.#accessPolicy, message.kind === 'c2c' ? 'direct' : 'group', sender),
+      steerMedia: () => qqInboundMessage(message, { fetchImpl: this.#fetchImpl }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,

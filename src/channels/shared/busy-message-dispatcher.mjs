@@ -22,12 +22,27 @@ export class BusyMessageDispatcher {
   dispatch({
     key, messageId, text, commandText = text, eligible, harness, state, status,
     control, signal, enhancement, pendingInteraction, acceptedMessageIds,
-    mode = harness.currentBusyMessageMode?.(), onFailure,
+    mode = harness.currentBusyMessageMode?.(), onFailure, steerMedia,
     enqueue, send, logger = console, onSteered, onError, steerReceipt = true,
   }) {
     // Read once, before any await: a settings change cannot reinterpret this input.
-    const steer = normalizeBusyMessageMode(mode) === 'steer'
-      && (typeof eligible === 'function' ? eligible() : eligible) && Boolean(text?.trim()) && !isSharedLocalCommand(commandText);
+    const steerCandidate = normalizeBusyMessageMode(mode) === 'steer'
+      && (typeof eligible === 'function' ? eligible() : eligible) && !isSharedLocalCommand(commandText);
+    // A picture or an attachment sent with the follow-up steers as one message:
+    // the words and the media of one user action reach the running turn together.
+    // Only a steering attempt inspects the media, and unreadable media never turns
+    // a follow-up into an error — it falls back to the ordinary text steer.
+    let media = null;
+    if (steerCandidate) {
+      try {
+        media = typeof steerMedia === 'function' ? steerMedia() : steerMedia;
+      } catch {
+        media = null;
+      }
+    }
+    const images = Array.isArray(media?.images) ? media.images.filter(Boolean) : [];
+    const files = Array.isArray(media?.files) ? media.files.filter(Boolean) : [];
+    const steer = steerCandidate && (Boolean(text?.trim()) || images.length > 0 || files.length > 0);
     const report = async (error) => {
       onFailure?.(error);
       if (signal?.aborted || error?.code === 'turn-stopped') return;
@@ -48,6 +63,7 @@ export class BusyMessageDispatcher {
       signal?.throwIfAborted();
       const submitted = await steerMessage(text, harness, state, key, {
         signal, control, enhancement, pendingInteraction: pendingInteraction(), bestEffort: true,
+        ...(images.length > 0 || files.length > 0 ? { media: { images, files } } : {}),
       });
       if (!submitted) return queue(true);
       // Submission is final even if its receipt fails.

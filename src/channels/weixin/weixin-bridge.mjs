@@ -562,8 +562,18 @@ export class WeixinHarnessBridge {
     }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
-      eligible: () => isNativeWeixinText(message) && !extractWeixinReplyReference(message)
+      eligible: () => (isNativeWeixinText(message)
+          || hasWeixinImageItems(message) || hasWeixinFileItems(message))
+        && !extractWeixinReplyReference(message)
         && canAutomaticallySteer(this.#accessPolicy, 'direct', sender),
+      steerMedia: () => ({
+        images: typeof this.#api?.inboundImages === 'function'
+          ? this.#api.inboundImages(message)
+          : extractWeixinImages(message),
+        files: typeof this.#api?.inboundFiles === 'function'
+          ? this.#api.inboundFiles(message)
+          : extractWeixinFiles(message),
+      }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,

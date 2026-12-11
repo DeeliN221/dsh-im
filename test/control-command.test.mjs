@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   isControlCommand,
   runControlCommand,
+  steerMessage,
 } from '../src/channels/shared/control-command.mjs';
 import { HarnessApprovalQueue } from '../src/channels/shared/harness-approval.mjs';
 import { captureContextEnhancementSource } from '../src/channels/shared/context-enhancement.mjs';
@@ -136,6 +137,28 @@ test('/steer requires text, preserves multiple lines, and rejects images', async
     control,
     {},
   ]);
+});
+
+test('a follow-up with a picture steers as one message that carries the media', async () => {
+  const { calls, harness, state } = fixture();
+  const owner = {};
+  const control = { owner, key: 'direct:one' };
+  const images = [{ kind: 'image', source: 'inbound' }];
+  assert.equal(await steerMessage('see the screenshot', harness, state, 'direct:one', {
+    control, media: { images, files: [] },
+  }), true);
+  assert.deepEqual(calls.find(([method]) => method === 'steerActiveTurn'), [
+    'steerActiveTurn', 'session-one', 'see the screenshot', control, { images, files: [] },
+  ]);
+  calls.length = 0;
+  assert.equal(await steerMessage('', harness, state, 'direct:one', {
+    control, media: { images: [], files: [{ kind: 'file', name: 'report.pdf' }] },
+  }), true);
+  assert.deepEqual(calls.find(([method]) => method === 'steerActiveTurn')?.[4], {
+    images: [], files: [{ kind: 'file', name: 'report.pdf' }],
+  });
+  assert.equal(await steerMessage('', harness, state, 'direct:one', { control }), false,
+    'no words and no attachment is not a submission');
 });
 
 test('/steer never reaches Harness while an interaction is pending', async () => {

@@ -17,7 +17,11 @@ function fixture() {
     key: 'chat', eligible: true, text: 'message', status: {},
     state: { sessionFor: () => 'session', hasSeen: (id) => seen.has(id), markSeen: async (id) => { seen.add(id); } },
     harness: { currentBusyMessageMode: () => mode, workspaceSession: () => ({
-      steerActiveTurn: async (text) => { calls.push(['steer', text]); return submission.promise; },
+      steerActiveTurn: async (text, control, options) => {
+        const media = options && (options.images || options.files) ? options : undefined;
+        calls.push(media ? ['steer', text, media] : ['steer', text]);
+        return submission.promise;
+      },
     }) },
     acceptedMessageIds, pendingInteraction: () => pending,
     enqueue: ({ alreadyRecorded }) => { calls.push(['queue', alreadyRecorded]); return turn.promise; },
@@ -48,6 +52,28 @@ test('routing is FIFO across a delayed false submission and a mode change; it ne
   f.turn.resolve();
   await Promise.all([first, second, third, f.dispatcher.whenIdle()]);
   assert.equal(f.acceptedMessageIds.size, 0);
+});
+
+test('a follow-up carrying a picture steers as one message with its media', async () => {
+  const f = fixture();
+  const media = { images: [{ kind: 'image', source: 'inbound' }] };
+  const routed = f.dispatch('picture', { text: 'look at this', steerMedia: () => media });
+  await tick();
+  const steer = f.calls.find(([op]) => op === 'steer');
+  assert.deepEqual(steer, ['steer', 'look at this', { images: media.images, files: [] }]);
+  assert.equal(f.calls.filter(([op]) => op === 'queue').length, 0);
+  f.submission.resolve(true);
+  await routed;
+});
+
+test('media alone steers when its chat is busy and the harness accepts it', async () => {
+  const f = fixture();
+  const media = { files: [{ kind: 'file', name: 'report.pdf' }] };
+  const routed = f.dispatch('attachment', { text: '', steerMedia: media });
+  await tick();
+  assert.deepEqual(f.calls.find(([op]) => op === 'steer'), ['steer', '', { images: [], files: media.files }]);
+  f.submission.resolve(true);
+  await routed;
 });
 
 test('ineligible attachment reserves its place after a pending steering decision', async () => {

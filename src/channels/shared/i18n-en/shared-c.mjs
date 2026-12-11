@@ -151,6 +151,8 @@ export default {
   '_正在搜索网络并整理信息…_': '_Searching the web and gathering information…_',
   '_正在使用 {name}…_': '_Using {name}…_',
 
+  '补充的图片或附件如下，请一并查看。': 'The picture or attachment you added follows; please take it into account.',
+
   // image-prompt.mjs
   '请分析这张图片。': 'Analyze this image.',
 
