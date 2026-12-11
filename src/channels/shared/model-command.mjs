@@ -3,6 +3,7 @@ import { splitWorkspaceCommandMessage } from './workspace-command.mjs';
 import { t } from './i18n.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
 import { withSessionBindingLock } from './session-binding-lock.mjs';
+import { isNonNativeModel, isNonNativeProvider } from './model-nativity.mjs';
 
 const MODEL_COMMAND = /^\/model(?=$|\s)/i;
 const MODELS_COMMAND = /^\/models(?=$|\s)/i;
@@ -63,46 +64,80 @@ function normalizeReasoning(value) {
   };
 }
 
+function normalizeExcluded(value) {
+  if (!Array.isArray(value)) return [];
+  const excluded = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object'
+      || typeof entry.provider !== 'string' || !entry.provider
+      || typeof entry.model !== 'string' || !entry.model
+      || !Number.isSafeInteger(entry.position) || entry.position <= 0) continue;
+    excluded.push({ provider: entry.provider, model: entry.model, position: entry.position });
+  }
+  return excluded;
+}
+
 function normalizeCatalog(value, { requireCurrent = false } = {}) {
   if (!value || typeof value !== 'object'
     || !Array.isArray(value.groups) || !Array.isArray(value.failures)) {
     throw new TypeError('Harness returned an invalid model catalog');
   }
-  const groups = value.groups.map((group) => {
+  const groups = [];
+  // The Host catalog also carries models only the web ACP surface can execute.
+  // An IM conversation lists native models only; the held-back entries are kept
+  // as evidence so /model can explain a refusal instead of guessing.
+  const excluded = normalizeExcluded(value.excluded);
+  let position = 0;
+  for (const group of value.groups) {
     if (!group || typeof group !== 'object'
       || typeof group.id !== 'string' || !group.id
       || typeof group.name !== 'string' || !group.name
       || !Array.isArray(group.models)) {
       throw new TypeError('Harness returned an invalid model provider group');
     }
-    return {
-      id: group.id,
-      name: group.name,
-      models: group.models.map((model) => {
-        if (!model || typeof model !== 'object'
-          || typeof model.id !== 'string' || !model.id
-          || typeof model.name !== 'string' || !model.name
-          || (model.description !== undefined && typeof model.description !== 'string')) {
-          throw new TypeError('Harness returned an invalid model');
+    const models = [];
+    for (const model of group.models) {
+      position += 1;
+      if (!model || typeof model !== 'object'
+        || typeof model.id !== 'string' || !model.id
+        || typeof model.name !== 'string' || !model.name
+        || (model.description !== undefined && typeof model.description !== 'string')) {
+        throw new TypeError('Harness returned an invalid model');
+      }
+      if (isNonNativeModel(group, model)) {
+        if (!excluded.some((entry) => (
+          entry.provider === group.id
+          && entry.model === model.id
+          && entry.position === position
+        ))) {
+          excluded.push({ provider: group.id, model: model.id, position });
         }
-        return {
-          id: model.id,
-          name: model.name,
-          ...(model.description === undefined ? {} : { description: model.description }),
-          ...(model.reasoning === undefined
-            ? {}
-            : { reasoning: normalizeReasoning(model.reasoning) }),
-        };
-      }),
-    };
-  });
-  const failures = value.failures.map((failure) => {
+        continue;
+      }
+      models.push({
+        id: model.id,
+        name: model.name,
+        ...(model.description === undefined ? {} : { description: model.description }),
+        ...(model.reasoning === undefined
+          ? {}
+          : { reasoning: normalizeReasoning(model.reasoning) }),
+      });
+    }
+    // A provider that listed no model at all keeps its heading; a group this
+    // gate emptied must not leave an empty heading in the offered list.
+    if (models.length > 0 || group.models.length === 0) {
+      groups.push({ id: group.id, name: group.name, models });
+    }
+  }
+  const failures = value.failures.flatMap((failure) => {
     if (!failure || typeof failure !== 'object'
       || typeof failure.id !== 'string' || !failure.id
       || typeof failure.name !== 'string' || !failure.name) {
       throw new TypeError('Harness returned an invalid model provider failure');
     }
-    return { id: failure.id, name: failure.name };
+    // A held-back engine's failure (logged out, unreachable) is not actionable
+    // from an IM chat, and naming it would advertise the engine.
+    return isNonNativeProvider(failure.id) ? [] : [{ id: failure.id, name: failure.name }];
   });
   let current = null;
   if (value.current !== undefined) {
@@ -124,7 +159,12 @@ function normalizeCatalog(value, { requireCurrent = false } = {}) {
   } else if (requireCurrent) {
     throw new TypeError('Harness returned no current model');
   }
-  return { groups, failures, current };
+  return {
+    groups,
+    failures,
+    current,
+    ...(excluded.length > 0 ? { excluded } : {}),
+  };
 }
 
 function modelId(provider, model) {
@@ -253,6 +293,36 @@ function invalidModelNumberMessage(requested) {
     '',
     t('请发送 /models 查看并输入有效的正整数序号。'),
   ].join('\n');
+}
+
+/**
+ * Refusal for a model the IM conversation cannot execute itself.
+ *
+ * The model is real and usable — on the web ACP surface — so "unknown model"
+ * would be wrong and would invite a retry. Naming the surface and the reason is
+ * actionable, and no Session is created, selected, or archived by this answer.
+ */
+function nonNativeModelMessage() {
+  return [
+    t('该模型由 ACP 引擎提供，只能在网页 ACP 会话中使用；IM 通道只支持原生模型。'),
+    '',
+    t('请发送 /models 查看可用模型。'),
+  ].join('\n');
+}
+
+function providerOf(requested) {
+  const separator = requested.indexOf('/');
+  return separator > 0 ? requested.slice(0, separator) : '';
+}
+
+/** Whether the catalog held back this exact `provider/model` as non-native. */
+function isExcludedSelection(catalog, requested) {
+  return (catalog.excluded ?? []).some((entry) => `${entry.provider}/${entry.model}` === requested);
+}
+
+/** Whether the unfiltered catalog put a held-back (non-native) model at `position`. */
+function isExcludedPosition(catalog, position) {
+  return (catalog.excluded ?? []).some((entry) => entry.position === position);
 }
 
 function invalidReasoningNumberMessage(requested) {
@@ -386,6 +456,50 @@ function errorCode(error) {
   return error?.code ?? error?.failure?.code;
 }
 
+/**
+ * Keep the Host's original failure code on every unmapped answer.
+ *
+ * A generic "please retry" sentence alone gives a person nothing to act on and
+ * leaves support without the one fact that identifies the failure, so an
+ * unclassified code is appended verbatim (already display-sanitized).
+ */
+function withErrorCode(message, code) {
+  return typeof code === 'string' && code
+    ? `${message}\n${t('错误码：{code}', { code: safeDisplayText(code) })}`
+    : message;
+}
+
+/**
+ * Actionable copy for the ACP engine's declared selection failures.
+ *
+ * These arrive as stable `acp/*` codes (dsh-acp `AcpSelectionCode`) when an
+ * engine model is switched in a Session a native IM conversation cannot turn
+ * into an engine Session. Mapping them here is what keeps the IM reader from
+ * receiving one opaque sentence with no next step.
+ */
+function acpSelectionMessage(code) {
+  if (code === 'acp/selection-busy') {
+    return t('当前任务正在运行，无法切换 ACP 引擎。请等待完成或先发送 /stop。');
+  }
+  if (code === 'acp/model-requires-engine-session') {
+    return [
+      t('该模型需要 ACP 引擎会话，IM 通道只支持原生模型。'),
+      '',
+      t('请在网页 ACP 会话中切换该模型，或在本聊天选择原生模型。'),
+    ].join('\n');
+  }
+  if (code === 'acp/model-unavailable') {
+    return t('ACP 引擎当前不提供该模型，可能未登录或不在可见列表中；请先在网页端确认该 ACP 订阅。');
+  }
+  if (code === 'acp/engine-unavailable') {
+    return t('ACP 引擎暂时不可用，请检查该订阅的登录状态或稍后重试。');
+  }
+  if (code === 'acp/switch-attachment') {
+    return t('切换 ACP 引擎无法携带当前图片附件，请先移除图片再重试。');
+  }
+  return null;
+}
+
 function modelErrorMessage(error, action) {
   const code = errorCode(error);
   if (code === 'agent-busy') {
@@ -394,6 +508,8 @@ function modelErrorMessage(error, action) {
   if (isSessionNotFound(code)) {
     return t('当前聊天绑定的会话已不存在，请重试。');
   }
+  const acpMessage = acpSelectionMessage(code);
+  if (acpMessage) return acpMessage;
   if (code === 'model-unavailable' || code === 'session/model-unavailable') {
     if (action === 'reasoning-select') {
       return t('无法切换推理等级。当前模型或推理等级不可用。');
@@ -431,10 +547,16 @@ function modelErrorMessage(error, action) {
     if (action === 'reasoning-select') return t('推理等级切换已取消。');
     return t('模型切换已取消。');
   }
-  if (action === 'list') return t('暂时无法获取模型列表，请稍后重试。');
-  if (action === 'reasoning-list') return t('暂时无法获取推理等级，请稍后重试。');
-  if (action === 'reasoning-select') return t('推理等级切换失败，请稍后重试。');
-  return t('模型切换失败，请稍后重试。');
+  if (action === 'list') {
+    return withErrorCode(t('暂时无法获取模型列表，请稍后重试。'), code);
+  }
+  if (action === 'reasoning-list') {
+    return withErrorCode(t('暂时无法获取推理等级，请稍后重试。'), code);
+  }
+  if (action === 'reasoning-select') {
+    return withErrorCode(t('推理等级切换失败，请稍后重试。'), code);
+  }
+  return withErrorCode(t('模型切换失败，请稍后重试。'), code);
 }
 
 async function boundSession(harness, state, key, options) {
@@ -657,6 +779,11 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
     && (!requested.includes('/') || requested.startsWith('/') || requested.endsWith('/'))) {
     return commandResult(t(MODEL_USAGE));
   }
+  // An engine model is real, but it cannot run in this conversation: refuse it
+  // before any Session work so no Session is created, switched, or archived.
+  if (!numberRequest && isNonNativeProvider(providerOf(requested))) {
+    return commandResult(nonNativeModelMessage());
+  }
   if (options.pendingInteraction) {
     return commandResult([
       t('当前任务正在等待你的回答或审批。'),
@@ -675,11 +802,22 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
       const catalog = bound
         ? await sessionCatalog(bound.session, requestOptions)
         : await listCatalog(harness, requestOptions);
+      // A model the filter held back is neither "unknown" nor selectable: say
+      // which surface owns it and stop before touching the Session.
+      if (!numberRequest && isExcludedSelection(catalog, requested)) {
+        return commandResult(nonNativeModelMessage());
+      }
       const selection = numberRequest
         ? modelAt(catalog, numberRequest.index)
         : matchingModel(catalog, requested);
       if (!selection) {
-        if (numberRequest) return commandResult(invalidModelNumberMessage(requested));
+        if (numberRequest) {
+          return commandResult(
+            isExcludedPosition(catalog, numberRequest.index)
+              ? nonNativeModelMessage()
+              : invalidModelNumberMessage(requested),
+          );
+        }
         return commandResult([
           t('没有找到模型：{model}', { model: safeDisplayText(requested) }),
           '',

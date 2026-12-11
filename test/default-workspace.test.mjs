@@ -207,6 +207,9 @@ test('commands bind default sessions by id or number and retain them after reloa
       assert.ok(sessions.has(payload.sessionId));
       return { events: [] };
     }
+    // This Host advertises no engine (ACP) model, so a new Session is never
+    // re-checked against a native fallback and creation stays a single RPC.
+    if (method === 'llm.models') return { groups: [], failures: [] };
     assert.equal(method, 'session.create');
     assert.equal(payload.workspaceId, undefined);
     creates.push(payload);
@@ -317,6 +320,8 @@ test('new default bots can list sessions before their first message and recreate
   client.rpc = async (method, payload) => {
     if (method === 'workspace.list') return { items: [], archivedSessionIds: [] };
     if (method === 'session.list') return { items: [] };
+    // No engine model is advertised, so creating the Session is the only call.
+    if (method === 'llm.models') return { groups: [], failures: [] };
     assert.equal(method, 'session.create');
     // The conversation names the Session before creating it, so the payload now
     // carries that id alongside the workspace directory.

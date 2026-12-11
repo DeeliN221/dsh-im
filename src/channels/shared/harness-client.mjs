@@ -27,6 +27,7 @@ import { extractConnectionEvidence, messageDiagnosticError } from './connection-
 import { PromptFailureTracker } from './prompt-failure-tracker.mjs';
 import { allowsReplyContent, normalizeReplyContent } from './reply-content.mjs';
 import { isSessionLogCorrupt, isSessionNotFound } from './session-error.mjs';
+import { withNativeModelsOnly } from './model-nativity.mjs';
 
 // Every channel plugin runs in the same Host process. Sharing ownership by
 // Host identity (or an explicitly configured HTTP origin) prevents clients
@@ -1319,7 +1320,11 @@ export class HarnessClient {
     if (!this.#apiProxy || options.fresh === true) {
       try {
         const value = await this.rpc('llm.models', {}, 30_000, options);
-        return validateModelCatalog(value, 'llm.models');
+        // An IM conversation cannot execute an external engine model, so the
+        // catalog every channel, menu and command reads holds native models
+        // only. The Host catalog itself stays untouched: the web picker needs
+        // the ACP groups this filter holds back.
+        return withNativeModelsOnly(validateModelCatalog(value, 'llm.models'));
       } finally {
         if (this.#apiProxy) invalidateModelCatalog(modelCatalogCaches.get(this.#apiProxy));
       }
@@ -1336,7 +1341,9 @@ export class HarnessClient {
       const pending = this.rpc('llm.models', {}, 30_000, {
         ...options, signal: entry.controller.signal,
       }).then((value) => {
-        const catalog = structuredClone(validateModelCatalog(value, 'llm.models'));
+        const catalog = structuredClone(withNativeModelsOnly(
+          validateModelCatalog(value, 'llm.models'),
+        ));
         if (modelCatalogCaches.get(this.#apiProxy) === entry && entry.pending === pending) {
           entry.value = catalog;
           entry.expiresAt = Date.now() + MODEL_CATALOG_TTL_MS;
@@ -1359,7 +1366,7 @@ export class HarnessClient {
     if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
     await this.ensureRunning(options);
     const value = await this.rpc('session.models', { sessionId }, 30_000, options);
-    return validateModelCatalog(value, 'session.models', { session: true });
+    return withNativeModelsOnly(validateModelCatalog(value, 'session.models', { session: true }));
   }
 
   async getSessionPermissions(sessionId, options = {}) {

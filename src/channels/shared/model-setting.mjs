@@ -1,3 +1,5 @@
+import { isNonNativeModel, isNonNativeProvider } from './model-nativity.mjs';
+
 const MAX_PROVIDER_ID_LENGTH = 256;
 const MAX_MODEL_ID_LENGTH = 1_024;
 const MAX_EFFORT_ID_LENGTH = 256;
@@ -91,6 +93,10 @@ export function normalizeModelCatalog(value) {
     const models = [];
     for (const entry of Array.isArray(candidate.models) ? candidate.models : []) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      // Settings selectors and their save validation share this normalizer, so
+      // an engine model (ACP) can neither be offered nor saved for a bot: an IM
+      // conversation cannot run one, and the web ACP selector is where it lives.
+      if (isNonNativeModel(candidate, entry)) continue;
       const model = cleanId(entry.id, MAX_MODEL_ID_LENGTH);
       if (!model) continue;
       const key = `${provider}\u0000${model}`;
@@ -118,6 +124,9 @@ export function normalizeModelCatalog(value) {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
     const id = cleanId(candidate.id, MAX_PROVIDER_ID_LENGTH);
     if (!id) continue;
+    // A held-back provider's failure ("engine not logged in") is not something
+    // an IM user can act on, and naming it would advertise the engine anyway.
+    if (isNonNativeProvider(id)) continue;
     failures.push({ id, name: cleanLabel(candidate.name, id) });
   }
   return { groups, failures };
