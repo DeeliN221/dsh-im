@@ -23,7 +23,7 @@ export class BusyMessageDispatcher {
     key, messageId, text, commandText = text, eligible, harness, state, status,
     control, signal, enhancement, pendingInteraction, acceptedMessageIds,
     mode = harness.currentBusyMessageMode?.(), onFailure,
-    enqueue, isQueued, send, logger = console, onSteered, onError, steerReceipt = true,
+    enqueue, send, logger = console, onSteered, onError, steerReceipt = true,
   }) {
     // Read once, before any await: a settings change cannot reinterpret this input.
     const steer = normalizeBusyMessageMode(mode) === 'steer'
@@ -37,17 +37,7 @@ export class BusyMessageDispatcher {
       logger.error?.('[dsh-im] failed to route a message:', messageFailureDiagnostic(error, failure));
       await Promise.resolve().then(() => send(messageFailureText(failure))).catch(() => undefined);
     };
-    const queue = (alreadyRecorded = false) => {
-      const waiting = isQueued();
-      // Reserve FIFO position before sending the optional receipt.
-      const completion = enqueue({ alreadyRecorded });
-      const receipt = waiting
-        ? Promise.resolve().then(() => send(t('已排队，等待前序消息处理。'))).catch((error) => {
-            logger.warn?.('[dsh-im] failed to send queue receipt:', error);
-          })
-        : Promise.resolve();
-      return { completion: Promise.all([completion, receipt]).then(([result]) => result) };
-    };
+    const queue = (alreadyRecorded = false) => ({ completion: enqueue({ alreadyRecorded }) });
     const route = async () => {
       signal?.throwIfAborted();
       if (!steer || pendingInteraction()) return queue();

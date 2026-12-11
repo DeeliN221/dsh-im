@@ -162,7 +162,9 @@ for (const channel of channels) {
     const first = f.bridge.accept(f.message('one', 'long task'));
     await eventually(() => f.asks.length === 1);
     const queued = f.bridge.accept(f.message('two', 'next task'));
-    await eventually(() => f.replies.some((text) => text.includes('已排队')));
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(f.replies.some((text) => text.includes('已排队')), false,
+      'a queued follow-up is never announced as a receipt');
     assert.equal(f.asks.length, 1);
     assert.equal(f.steers.length, 0);
     await f.bridge.accept(f.message('manual', '/steer correction'));
@@ -181,8 +183,10 @@ for (const channel of channels) {
     const first = f.bridge.accept(f.message('one', 'long task'));
     await eventually(() => f.asks.length === 1);
     const next = f.bridge.accept(f.message('two', 'ordinary followup'));
-    await eventually(() => f.replies.some((text) => text.includes('已排队')));
+    await new Promise((done) => setTimeout(done, 20));
     assert.equal(f.steers.length, 0);
+    assert.equal(f.replies.some((text) => text.includes('已排队')), false,
+      'queued without an announce');
     f.first.resolve();
     await Promise.all([first, next]);
     assert.equal(f.asks.length, 2);
@@ -195,8 +199,11 @@ for (const channel of channels) {
       await eventually(() => f.asks.length === 1);
       f[outcome]();
       const next = f.bridge.accept(f.message('two', 'followup'));
-      if (outcome === 'refuseSteer') await eventually(() => f.replies.some((text) => text.includes('已排队')));
-      else await next;
+      if (outcome === 'refuseSteer') {
+        await new Promise((done) => setTimeout(done, 20));
+        assert.equal(f.replies.some((text) => text.includes('已排队')), false,
+          'a refused steer queues without an announce');
+      } else await next;
       assert.equal(f.asks.length, 1);
       f.first.resolve();
       await Promise.all([first, next]);

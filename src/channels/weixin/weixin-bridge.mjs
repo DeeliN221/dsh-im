@@ -569,7 +569,6 @@ export class WeixinHarnessBridge {
       acceptedMessageIds: this.#acceptedMessageIds,
       pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
       enhancement: this.#acceptedMessageIds.get(messageId),
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
       send: (reply) => this.#sendOutOfBand(key, sender, reply, contextToken, runId),
       steerReceipt: false,

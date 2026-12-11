@@ -1224,7 +1224,6 @@ export class WecomHarnessBridge {
         snapshot: this.#acceptedMessageIds.get(messageId),
         source: () => ({ channel: 'wecom', senderId, chatId }),
       },
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(frame, messageId, key, options),
       send: (reply) => this.#sendImmediate(frame, chatId, reply),
     });

@@ -413,7 +413,6 @@ export class WecomAppBridge {
         snapshot: this.#acceptedMessageIds.get(messageId),
         source: () => ({ channel: 'wecom-app', senderId: sender, chatId: sender }),
       },
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, { ...options, sink }),
       send: (reply) => this.#send(sender, reply),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),

@@ -808,7 +808,6 @@ export class QqHarnessBridge {
           senderName: message.kind === 'group' ? message.senderName : undefined,
           chatId: message.kind === 'group' ? message.groupOpenid : sender }),
       },
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
       send: (reply) => addressed ? this.#bot.sendText(message.replyTarget, reply) : Promise.resolve(),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),
