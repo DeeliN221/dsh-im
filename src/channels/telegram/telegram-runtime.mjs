@@ -1831,7 +1831,7 @@ export class TelegramRuntime {
         // Pass the bot's steer/queue setting explicitly, matching DingTalk and
         // Discord; the bridge would otherwise fall back to the same scoped
         // harness getter, but an explicit value keeps the wiring visible.
-        const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'queue';
+        const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'steer';
         // The bridge owns turn ordering; awaiting it here would park the
         // conversation behind a turn that waits for the user.
         void this.#bridge.accept(message, { contextSnapshot, busyMessageMode }).catch((error) => {

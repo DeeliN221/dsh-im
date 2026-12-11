@@ -386,11 +386,14 @@ function normalizeDocument(value) {
       } catch { /* A damaged display name must not disable the bot. */ }
     }
   }
+  // The document stores the exception only: steering is the default, so a bot
+  // that stays on it leaves no field behind. A legacy 'steer' record carries
+  // the same meaning as the new default and is dropped on read without a write.
   const busyMessageModes = Object.create(null);
   if (value.busyMessageModes && typeof value.busyMessageModes === 'object'
     && !Array.isArray(value.busyMessageModes)) {
     for (const [id, mode] of Object.entries(value.busyMessageModes)) {
-      if (Object.hasOwn(workspaces, id) && mode === 'steer') busyMessageModes[id] = mode;
+      if (Object.hasOwn(workspaces, id) && mode === 'queue') busyMessageModes[id] = mode;
     }
   }
   // A damaged switch set must not take the bot's workspace or preset with it:
@@ -1240,7 +1243,8 @@ export class BotWorkspaceStore {
         throw error;
       }
       const next = { ...this.#busyMessageModes };
-      if (mode === 'steer') next[id] = mode;
+      // Steering is the default, so only the queue opt-in needs a record.
+      if (mode === 'queue') next[id] = mode;
       else delete next[id];
       // Publish only after the same atomic write used by the other bot settings.
       await this.#persist(this.#contextEnhancement, this.#deliveryTargets,
@@ -2319,7 +2323,9 @@ export function createBotWorkspaceScope(
         };
       }
       if (property === 'currentBusyMessageMode') {
-        return () => isCurrentScope() ? workspaces.busyMessageModeFor(botId) : 'queue';
+        return () => isCurrentScope()
+          ? workspaces.busyMessageModeFor(botId)
+          : normalizeBusyMessageMode(undefined);
       }
       if (property === 'currentReplyContent') {
         return () => (isCurrentScope()

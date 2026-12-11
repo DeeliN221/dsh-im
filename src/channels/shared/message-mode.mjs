@@ -1,7 +1,14 @@
 export const SET_MESSAGE_MODE_ENDPOINT = 'bot.message-mode.set';
 
+/**
+ * Steering is the shipped default: a plain message sent while the bot is busy
+ * joins the running turn without asking for the "/steer" prefix. Queueing is
+ * the opt-in exception, so only an explicit 'queue' is persisted per bot.
+ */
+export const DEFAULT_BUSY_MESSAGE_MODE = 'steer';
+
 export function normalizeBusyMessageMode(value) {
-  return value === 'steer' ? 'steer' : 'queue';
+  return value === 'queue' ? 'queue' : DEFAULT_BUSY_MESSAGE_MODE;
 }
 
 export function validateBusyMessageMode(value) {

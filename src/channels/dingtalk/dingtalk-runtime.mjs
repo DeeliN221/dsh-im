@@ -311,7 +311,7 @@ export class DingtalkRuntime {
         } catch {
           // Optional settings failures leave the original message path active.
         }
-        const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'queue';
+        const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'steer';
         const task = Promise.resolve().then(async () => {
           if (this.#bridge !== bridge) return;
           let message;

@@ -78,6 +78,9 @@ function blockingHarness() {
     asks,
     harness: {
       ensureRunning: async () => true,
+      // These cases cover the queue path, so the bot asks for it explicitly:
+      // steering is the shipped default.
+      currentBusyMessageMode: () => 'queue',
       currentWorkspace: () => null,
       sessionExists: async () => true,
       createSession: async () => 'session',
@@ -106,6 +109,9 @@ function answeringHarness() {
     asks,
     harness: {
       ensureRunning: async () => true,
+      // These cases cover the queue path, so the bot asks for it explicitly:
+      // steering is the shipped default.
+      currentBusyMessageMode: () => 'queue',
       currentWorkspace: () => null,
       sessionExists: async () => true,
       createSession: async () => 'session',

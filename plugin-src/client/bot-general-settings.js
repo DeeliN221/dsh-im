@@ -35,7 +35,7 @@ const SAVE_ENDPOINTS = Object.freeze({
 export function BotGeneralSettingsPage({ channel, account, rpcCall }) {
   const modeId = React.useId();
   const [settings, setSettings] = React.useState(() => ({
-    busyMessageMode: 'queue',
+    busyMessageMode: 'steer',
     stepCardPanels: normalizeFeishuStepCardPanels(),
     replyContent: normalizeReplyContent(),
   }));
