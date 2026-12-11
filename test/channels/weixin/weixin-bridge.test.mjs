@@ -2962,3 +2962,50 @@ for (const line of ['/plan', '/goal pause']) {
     assert.deepEqual(sent, [COMMAND_PERMISSION_DENIED_MESSAGE]);
   });
 }
+
+test('Weixin keeps one send that carries text and pictures as a single prompt', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-mixed');
+  const asks = [];
+  const image = { name: 'image', load: async () => ({ data: Buffer.from([1, 2, 3]), mediaType: 'image/png' }) };
+  const file = { name: '报告.pdf', load: async () => ({ data: Buffer.from('pdf'), name: '报告.pdf' }) };
+  const bridge = new WeixinHarnessBridge({
+    api: {
+      sendText: async () => ({ messageId: 'mixed-answer' }),
+      inboundImages: () => [image],
+      inboundFiles: () => [file],
+    },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, content, options) => {
+        asks.push({ content, images: options?.images ?? [], files: options?.files ?? [] });
+        return '收到';
+      },
+    },
+    state: fixture.state,
+  });
+
+  await bridge.accept({
+    message_id: 'weixin-mixed-send',
+    message_type: 1,
+    from_user_id: 'owner-user',
+    context_token: 'context-mixed',
+    item_list: [
+      { type: 1, text_item: { text: '这个报错怎么处理？' } },
+      { type: 3, image_item: { media: { url: 'https://cdn.weixin.qq.com/image' } } },
+      { type: 4, file_item: { file_name: '报告.pdf', media: { url: 'https://cdn.weixin.qq.com/file' } } },
+    ],
+  });
+
+  assert.equal(asks.length, 1, 'one inbound message is one turn');
+  assert.equal(asks[0].images.length, 1, 'the picture travels with the words');
+  assert.equal(asks[0].files.length, 1, 'the attachment travels with the words');
+  const text = asks[0].content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n');
+  assert.match(text, /这个报错怎么处理？/);
+});
