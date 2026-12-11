@@ -6,6 +6,19 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+## [5.12.1-zzl.1]
+
+### Fixed / 修复
+
+- 微信/IM 通道只支持原生模型：模型目录入口统一过滤掉非原生（ACP）引擎分组与模型（判据为目录声明的 `execution` 或 `acp:` provider 前缀，不看展示名），`/models`、机器人卡片模型选择器、各渠道模型菜单与 `/model` 都只提供原生模型；已绑定会话的当前模型仍如实显示，便于定位历史会话。网页 ACP 选择器不受影响。
+  IM channels run native models only: the catalog entry point filters out non-native (ACP) engine groups and models — judged by the declared `execution` or the `acp:` provider prefix, never by a display name — so `/models`, the bot card's model selector, every channel's model menu, and `/model` offer native models only; a bound Session still reports the model it actually runs, so history stays diagnosable. The web ACP selector is unchanged.
+- `/model` 指定被过滤的 ACP 模型（序号或 `provider/model`）会被明确拒绝并说明「只能在网页 ACP 会话中使用」，不再落到「没有找到模型」，也不会新建、切换或归档任何会话。
+  `/model` naming a held-back ACP model (by index or `provider/model`) is refused with copy that says it is only available in a web ACP Session, instead of the misleading "model not found", and no Session is created, switched, or archived.
+- 机器人钉住的模型是 ACP 模型时判无效并回退：新建会话先回退到该机器人最近用过的原生模型，其次模型目录中的第一个原生模型；机器人跟随 Host 默认而默认是 ACP 模型时同样回退，并在 Host 日志记录 `[dsh-im] native model resolution:` 结构化原因。`/new`、`/reset` 和普通消息因此都落在原生模型上。
+  A bot pinned to an ACP model is treated as invalid: a new Session falls back to the native model the bot last used, then to the first native catalog model. A bot that follows a Host default that is itself an ACP model falls back the same way. Each correction logs a structured `[dsh-im] native model resolution:` line on the Host, so `/new`, `/reset`, and ordinary messages all land on a native model.
+- 补齐 ACP 引擎的稳定错误码（`acp/selection-busy`、`acp/model-requires-engine-session`、`acp/model-unavailable`、`acp/engine-unavailable`、`acp/switch-attachment`）为可行动中文提示；未映射的失败保留原始错误码，不再只有单行「模型切换失败，请稍后重试。」。
+  The ACP engine's stable selection codes (`acp/selection-busy`, `acp/model-requires-engine-session`, `acp/model-unavailable`, `acp/engine-unavailable`, `acp/switch-attachment`) now map to actionable copy, and an unmapped failure keeps its original code appended instead of one opaque "failed to switch the model" sentence.
+
 ## [5.12.0] - 2026-12-05
 
 ### Fixed / 修复

@@ -37,9 +37,16 @@ import {
   confirmsModelSelection,
   modelCatalogEntry,
   normalizeModelCatalog,
+  normalizeModelSelection,
   sameModelSelection,
   validateModelSelection,
 } from './model-setting.mjs';
+import {
+  isNativeSelection,
+  isNonNativeSelection,
+  nativeFallbackSelection,
+  partitionNativeCatalog,
+} from './model-nativity.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
 import { configValidationError, withConfigResource } from './config-read-error.mjs';
 import {
@@ -511,6 +518,17 @@ export class BotWorkspaceStore {
   #workspaces = {};
   #agentPresets = {};
   #models = {};
+  /**
+   * Last native model each bot actually ran a Session on.
+   *
+   * A fallback hint, not state: when a bot's own choice or the Host default
+   * names an engine (ACP) model this conversation cannot execute, the next
+   * Session is moved to the model this bot last used natively. Deliberately
+   * in-memory — persisting it would cost a document version for information the
+   * catalog re-derives, and a restart only downgrades the fallback to the first
+   * native catalog model.
+   */
+  #lastNativeModels = new Map();
   #aliases = Object.create(null);
   #busyMessageModes = Object.create(null);
   #replyContents = Object.create(null);
@@ -753,6 +771,31 @@ export class BotWorkspaceStore {
   modelFor(botId) {
     const selection = this.#models[botIdOf(botId)];
     return selection ? { ...selection } : null;
+  }
+
+  /** The last native model this bot executed, as a fallback hint (may be null). */
+  lastNativeModelFor(botId) {
+    const selection = this.#lastNativeModels.get(botIdOf(botId));
+    return selection ? { ...selection } : null;
+  }
+
+  /**
+   * Remember the native model a bot just ran (or will run) a Session on.
+   *
+   * Only native models are recorded: the point of this hint is to keep an IM
+   * conversation on a model it can execute. An invalid or engine model is
+   * ignored rather than rejected, because the caller is answering a message and
+   * a diagnostic must never fail that message.
+   * @param botId - the bot whose Session used the model.
+   * @param value - selection; reasoning effort is kept when valid.
+   * @returns the recorded selection, or null when nothing was recorded.
+   */
+  noteNativeModel(botId, value) {
+    const id = botIdOf(botId);
+    const selection = normalizeModelSelection(value);
+    if (!selection || !isNativeSelection(selection)) return null;
+    this.#lastNativeModels.set(id, selection);
+    return { ...selection };
   }
 
   aliasFor(botId) {
@@ -1699,6 +1742,7 @@ export class BotWorkspaceStore {
     delete this.#workspaces[id];
     delete this.#agentPresets[id];
     delete this.#models[id];
+    this.#lastNativeModels.delete(id);
     delete this.#aliases[id];
     delete this.#busyMessageModes[id];
     delete this.#replyContents[id];
@@ -1841,6 +1885,143 @@ function unavailableModelCatalog(cause) {
   const error = new Error(t('无法读取所选模型的列表，模型设置未保存，请重试。'), { cause });
   error.code = 'model-catalog-unavailable';
   return connectionStageError(error, 'status.read', undefined, { method: 'llm.models' });
+}
+
+/** The one message used when an ACP engine model is rejected on the IM side. */
+function nonNativeModelError(selection) {
+  const error = new Error(t('该模型由 ACP 引擎提供，只能在网页 ACP 会话中使用；IM 通道只支持原生模型。'));
+  error.code = 'model-non-native';
+  if (selection && typeof selection === 'object') error.selection = { ...selection };
+  return error;
+}
+
+function nativeFallbackUnavailable(current) {
+  const error = new Error(t('宿主默认模型是 ACP 引擎模型，而 IM 通道只支持原生模型；当前没有可用的原生模型目录。请先在网页把默认模型改为原生模型。'));
+  error.code = 'model-native-fallback-unavailable';
+  if (current && typeof current === 'object') error.current = { ...current };
+  return error;
+}
+
+/**
+ * Record why a Session's model was resolved away from the configured value.
+ *
+ * The decision is automatic and otherwise invisible — a bot keeps answering, on
+ * a model nobody chose — so each correction leaves a line naming the bot, the
+ * stage, and the configured/selected model. Structured as JSON so a deployment
+ * can grep one prefix.
+ */
+function modelDiagnostic(botId, stage, detail = {}) {
+  try {
+    console.warn(`[dsh-im] native model resolution: ${JSON.stringify({ botId, stage, ...detail })}`);
+  } catch {
+    // A diagnostic line must never fail the message it describes.
+  }
+}
+
+/** Read the native-only catalog, or null when it cannot be read right now. */
+async function readNativeCatalog(harness, botId, options) {
+  if (typeof harness?.listModels !== 'function') return null;
+  try {
+    return normalizeModelCatalog(await harness.listModels(options));
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    modelDiagnostic(botId, 'catalog-unavailable', {
+      message: typeof error?.message === 'string' ? error.message.slice(0, 200) : 'unknown',
+    });
+    return null;
+  }
+}
+
+/** Resolve a native model this bot may run, preferring the one it last used. */
+async function nativeFallbackModel(harness, workspaces, botId, options) {
+  const catalog = await readNativeCatalog(harness, botId, options);
+  if (!catalog) return null;
+  return nativeFallbackSelection(catalog, workspaces.lastNativeModelFor?.(botId) ?? null);
+}
+
+/** Select a model and require the Host to confirm exactly that model. */
+async function selectSessionModelVerified(harness, sessionId, selection, options) {
+  if (typeof harness?.selectSessionModel !== 'function') {
+    throw new TypeError('Harness does not support model selection');
+  }
+  const selected = (await harness.selectSessionModel(
+    sessionId,
+    selection,
+    options.signal ? { signal: options.signal } : {},
+  ))?.selected;
+  if (!confirmsModelSelection(selected, selection)) {
+    const error = new Error('Harness did not confirm the selected model');
+    error.code = 'model-selection-mismatch';
+    throw error;
+  }
+  return selected;
+}
+
+/**
+ * Keep a "follow the Host default" Session off an engine model.
+ *
+ * A new Session inherits the Host default when the bot sets no model, and that
+ * default can be an ACP engine model chosen on the web. This reads the model the
+ * Session actually reports and, only when it is an engine model, switches the
+ * Session to a native fallback before the first prompt runs. A native default is
+ * left untouched, so "follow the Host default" keeps its meaning.
+ *
+ * The check costs nothing on a Host that advertises no engine model at all: the
+ * catalog read proves that, and the per-Session read is skipped. A failed read
+ * never fails the message — the next new Session retries it — because a
+ * diagnostic must not take the conversation down.
+ */
+async function ensureNativeSessionModel({ harness, workspaces, botId, sessionId, options }) {
+  if (typeof harness?.listModels !== 'function'
+    || typeof harness?.getSessionModels !== 'function'
+    || typeof harness?.selectSessionModel !== 'function') return null;
+  let catalog;
+  try {
+    catalog = await harness.listModels(options);
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    modelDiagnostic(botId, 'catalog-unavailable', {
+      message: typeof error?.message === 'string' ? error.message.slice(0, 200) : 'unknown',
+    });
+    return null;
+  }
+  // No engine model is advertised, so the Host default cannot resolve to one.
+  // The entry-point filter already reports held-back models (`excluded`); a raw
+  // catalog (another harness implementation, a fixture) is partitioned here.
+  const engineModels = (Array.isArray(catalog?.excluded) && catalog.excluded.length > 0)
+    || partitionNativeCatalog(catalog).excluded.length > 0;
+  if (!engineModels) return null;
+  let current;
+  try {
+    current = (await harness.getSessionModels(sessionId, options))?.current;
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    modelDiagnostic(botId, 'session-model-read-failed', {
+      message: typeof error?.message === 'string' ? error.message.slice(0, 200) : 'unknown',
+    });
+    return null;
+  }
+  if (!current) return null;
+  if (!isNonNativeSelection(current)) {
+    workspaces.noteNativeModel?.(botId, current);
+    return null;
+  }
+  modelDiagnostic(botId, 'host-default-non-native', {
+    model: `${current.provider}/${current.model}`,
+  });
+  const fallback = nativeFallbackSelection(
+    normalizeModelCatalog(catalog),
+    workspaces.lastNativeModelFor?.(botId) ?? null,
+  );
+  if (!fallback) throw nativeFallbackUnavailable(current);
+  modelDiagnostic(botId, 'session-model-fallback', {
+    source: fallback.source,
+    model: `${fallback.selection.provider}/${fallback.selection.model}`,
+  });
+  // A detected engine Session is corrected or reported: never left running.
+  const applied = await selectSessionModelVerified(harness, sessionId, fallback.selection, options);
+  workspaces.noteNativeModel?.(botId, applied);
+  return applied;
 }
 
 function assertCurrentBotScope(isCurrentScope) {
@@ -2522,7 +2703,29 @@ export function createBotWorkspaceScope(
             ? currentConversationGeneration(conversationKey)
             : null;
           const agentPreset = workspaces.agentPresetFor(botId);
-          const model = inheritBotModel === false ? null : workspaces.modelFor(botId);
+          // Select the bot's own model only while this conversation can execute
+          // it. An engine (ACP) model runs solely in a web ACP Session, so a bot
+          // pinned to one falls back to a native model instead of opening — and
+          // archiving — Sessions behind an IM chat.
+          const configuredModel = inheritBotModel === false ? null : workspaces.modelFor(botId);
+          let model = null;
+          if (configuredModel && isNativeSelection(configuredModel)) {
+            model = configuredModel;
+          } else if (configuredModel) {
+            modelDiagnostic(botId, 'bot-model-non-native', {
+              model: `${configuredModel.provider}/${configuredModel.model}`,
+            });
+            const fallback = await nativeFallbackModel(target, workspaces, botId, options);
+            if (fallback) {
+              model = fallback.selection;
+              modelDiagnostic(botId, 'bot-model-fallback', {
+                source: fallback.source,
+                model: `${fallback.selection.provider}/${fallback.selection.model}`,
+              });
+            } else {
+              modelDiagnostic(botId, 'bot-model-fallback-unavailable', {});
+            }
+          }
           let workspace = workspaces.conversationWorkspaceFor(botId, conversationKey);
           if (agentPreset && workspaces.groupsByAgentPreset?.(botId)
             && !workspaces.hasConversationWorkspaceOverride(botId, conversationKey)) {
@@ -2544,19 +2747,15 @@ export function createBotWorkspaceScope(
             );
           }
           if (model) {
-            if (typeof target.selectSessionModel !== 'function') {
-              throw new TypeError('Harness does not support model selection');
-            }
-            const selected = await target.selectSessionModel(
-              sessionId,
-              model,
-              options.signal ? { signal: options.signal } : {},
-            );
-            if (!confirmsModelSelection(selected?.selected, model)) {
-              const error = new Error('Harness did not confirm the selected model');
-              error.code = 'model-selection-mismatch';
-              throw error;
-            }
+            const applied = await selectSessionModelVerified(target, sessionId, model, options);
+            workspaces.noteNativeModel?.(botId, applied);
+          } else if (inheritBotModel !== false) {
+            // "Follow the Host default": the default itself may be an engine
+            // model, so verify the Session's model and correct it before the
+            // first prompt runs. An explicit choice (/model) is native already.
+            await ensureNativeSessionModel({
+              harness: target, workspaces, botId, sessionId, options,
+            });
           }
           sessionGenerations.set(sessionId, {
             generation,
@@ -2647,7 +2846,15 @@ export function createBotWorkspaceScope(
             } : {}),
             async selectModel(selection, options = {}) {
               if (!dsBotId) {
-                return invokeCurrentSession('selectSessionModel', [selection, options], 'model selection');
+                const result = await invokeCurrentSession(
+                  'selectSessionModel',
+                  [selection, options],
+                  'model selection',
+                );
+                // A successful explicit choice is the best "last native model"
+                // evidence a later fallback can use.
+                workspaces.noteNativeModel?.(botId, selection);
+                return result;
               }
               options.signal?.throwIfAborted();
               if (!isCurrentSession()) throw workspaceSessionStale('DS Bot binding changed before model selection.');
@@ -2952,6 +3159,10 @@ export function createWorkspaceAwareController(controller, {
   const updateModel = (botId, value) => {
     const incarnation = workspaces.incarnationFor(botId);
     const model = validateModelSelection(value);
+    // The settings selector is filtered to native models, but a stale client
+    // snapshot or a scripted RPC can still name an engine model. Refuse it with
+    // the reason instead of the opaque "model unavailable" copy.
+    if (model && isNonNativeSelection(model)) throw nonNativeModelError(model);
     return withBotTransition(botId, async () => {
       const snapshot = await controller.status();
       if (!snapshot?.bots?.some((bot) => bot?.botId === botId)) {

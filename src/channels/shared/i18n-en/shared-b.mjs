@@ -251,6 +251,24 @@ export default {
   '模型切换失败，请稍后重试。': 'Failed to switch the model; please try again later.',
   '推理等级切换失败，请稍后重试。':
     'Failed to switch the reasoning effort; please try again later.',
+  // model-nativity.mjs / model-command.mjs — engine (ACP) models stay on the web.
+  '该模型由 ACP 引擎提供，只能在网页 ACP 会话中使用；IM 通道只支持原生模型。':
+    'This model runs on the ACP engine and is only available in ACP Sessions on the web; IM channels support native models only.',
+  '宿主默认模型是 ACP 引擎模型，而 IM 通道只支持原生模型；当前没有可用的原生模型目录。请先在网页把默认模型改为原生模型。':
+    'The Host default model is an ACP engine model, and IM channels support native models only. No native model catalog is available right now; change the Host default to a native model on the web first.',
+  '当前任务正在运行，无法切换 ACP 引擎。请等待完成或先发送 /stop。':
+    'A task is running, so the ACP engine cannot be switched. Wait for it to finish, or send /stop first.',
+  '该模型需要 ACP 引擎会话，IM 通道只支持原生模型。':
+    'This model needs an ACP engine Session, and IM channels support native models only.',
+  '请在网页 ACP 会话中切换该模型，或在本聊天选择原生模型。':
+    'Switch to this model in an ACP Session on the web, or pick a native model in this chat.',
+  'ACP 引擎当前不提供该模型，可能未登录或不在可见列表中；请先在网页端确认该 ACP 订阅。':
+    'The ACP engine does not currently offer this model — it may be signed out or hidden by the visibility list. Confirm that ACP subscription on the web first.',
+  'ACP 引擎暂时不可用，请检查该订阅的登录状态或稍后重试。':
+    'The ACP engine is unavailable right now. Check that subscription’s sign-in state or try again later.',
+  '切换 ACP 引擎无法携带当前图片附件，请先移除图片再重试。':
+    'Switching the ACP engine cannot carry the current image attachments. Remove the images and try again.',
+  '错误码：{code}': 'Error code: {code}',
   '模型命令仅支持纯文字，请移除图片后重试。':
     'Model commands support text only; please remove images and try again.',
   '模型和推理等级命令仅支持纯文字，请移除图片后重试。':
