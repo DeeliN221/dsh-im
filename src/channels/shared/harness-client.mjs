@@ -1904,23 +1904,43 @@ export class HarnessClient {
 
   async steerActiveTurn(sessionId, text, control, options = {}) {
     if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
-    if (typeof text !== 'string' || !text.trim()) {
-      throw new TypeError('Steering text is required');
+    const steeringText = typeof text === 'string' ? text : '';
+    const images = Array.isArray(options.images) ? options.images.filter(Boolean) : [];
+    const files = Array.isArray(options.files) ? options.files.filter(Boolean) : [];
+    // A follow-up that carries media is staged and submitted as one steer
+    // message, so a picture and the words sent with it reach the running turn
+    // together instead of becoming a second turn. Media has to pass the Host's
+    // prompt admission, which only the RPC offers, so the in-process executor
+    // keeps handling text-only steering.
+    const withMedia = images.length > 0 || files.length > 0;
+    if (!steeringText.trim() && !withMedia) {
+      throw new TypeError('Steering text or an attachment is required');
     }
     const ownership = await this.#refreshControlOwnership(sessionId, control, options);
     if (!ownership || ownership.stopRequested) return false;
     if (this.#activeControlOwnership(sessionId, control) !== ownership) return false;
+    let content = null;
+    if (withMedia) {
+      try {
+        content = await this.#steeringContent(sessionId, steeringText, images, files, options.signal);
+      } catch (error) {
+        // An attachment the Host cannot take must not turn a follow-up into an
+        // error: the caller falls back to the ordinary queued message.
+        if (options.signal?.aborted) throw options.signal.reason ?? error;
+        return false;
+      }
+    }
     const inputRpcId = `${this.#rpcIdPrefix}-steer-${randomUUID()}`;
     const releaseInputOrigin = registerImInputOrigin(this.#interactionRegistry, inputRpcId);
     try {
-      if (this.#controlExecutor) {
+      if (this.#controlExecutor && !withMedia) {
         const accepted = this.#controlExecutor({
           sessionId,
           expectedTurn: ownership.turn,
           promptRpcId: ownership.promptRpcId,
           inputRpcId,
           action: 'steer',
-          text,
+          text: steeringText,
         });
         if (accepted && typeof accepted.then === 'function') {
           throw new TypeError('controlExecutor must return synchronously');
@@ -1936,14 +1956,44 @@ export class HarnessClient {
       await this.rpc('session.prompt', {
         sessionId,
         mode: 'steer',
-        content: [{ type: 'text', text }],
+        content: content ?? [{ type: 'text', text: steeringText }],
         ...clientTimeZoneFields(),
       }, 30_000, { ...options, rpcId: inputRpcId });
       return true;
     } catch (error) {
       releaseInputOrigin();
+      // A media steer the Host refused before admitting it (an unsupported
+      // attachment, or a turn that closed in the same tick) is a definite
+      // decline: the caller queues the message instead. Anything else may have
+      // been accepted, and must keep its original outcome.
+      if (withMedia && error instanceof HarnessRpcError
+        && ['session/attachment-invalid', 'session/steer-unavailable', 'session/agent-busy'].includes(error.code)) {
+        return false;
+      }
       throw error;
     }
+  }
+
+  /** One steer message: the follow-up text plus whatever media came with it. */
+  async #steeringContent(sessionId, text, images, files, signal) {
+    let content = text.trim() ? [{ type: 'text', text }] : [{ type: 'text', text: t('补充的图片或附件如下，请一并查看。') }];
+    const stagedBatches = [];
+    if (files.length > 0) {
+      const staged = await this.#stageWorkspaceFiles(sessionId, files, signal);
+      stagedBatches.push(staged);
+      content = appendInboundFilesToPrompt(content, staged);
+    }
+    if (images.length > 0) {
+      const limits = await this.getImageInputLimits();
+      const sources = inboundImagesAsFiles(images, limits);
+      const staged = await this.#stageWorkspaceFiles(sessionId, sources, signal);
+      stagedBatches.push(staged);
+      const parts = await imageContentFromStaged(staged, limits, { signal });
+      content = appendInboundFilesToPrompt([...content, ...parts], {
+        files: stagedBatches.flatMap((batch) => batch.files),
+      });
+    }
+    return content;
   }
 
   #consumeInteractionOwnerships(sessionId, entries) {

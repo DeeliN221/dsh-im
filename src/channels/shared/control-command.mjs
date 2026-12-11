@@ -44,19 +44,27 @@ export function isControlCommand(text) {
 // all declines the injection instead of failing the message, which then takes
 // the ordinary queue that an explicit /steer still reports as an error.
 export async function steerMessage(text, harness, state, key, {
-  signal, control, enhancement, pendingInteraction = false, bestEffort = false,
+  signal, control, enhancement, pendingInteraction = false, bestEffort = false, media,
 } = {}) {
   if (pendingInteraction) return false;
+  const source = typeof text === 'string' ? text : '';
+  const images = Array.isArray(media?.images) ? media.images.filter(Boolean) : [];
+  const files = Array.isArray(media?.files) ? media.files.filter(Boolean) : [];
+  const withMedia = images.length > 0 || files.length > 0;
+  if (!withMedia && !source.trim()) return false;
   const session = boundSession(harness, state, key, { strict: !bestEffort });
   if (!session) return false;
   if (typeof session.steerActiveTurn !== 'function') {
     if (bestEffort) return false;
     throw new TypeError('Harness session does not support steering active turns');
   }
-  const steering = enhancement
-    ? enhanceContextContent(text, enhancement.snapshot, enhancement.source)
-    : text;
-  return session.steerActiveTurn(steering, control, requestOptions(signal));
+  const steering = enhancement && source.trim()
+    ? enhanceContextContent(source, enhancement.snapshot, enhancement.source)
+    : source;
+  return session.steerActiveTurn(steering, control, {
+    ...requestOptions(signal),
+    ...(withMedia ? { images, files } : {}),
+  });
 }
 
 export async function runControlCommand(text, harness, state, key, {

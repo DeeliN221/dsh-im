@@ -402,9 +402,11 @@ export class WecomAppBridge {
     }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
-      eligible: () => message.msgtype === 'text' && !hasImages
+      eligible: () => (message.msgtype === 'text' || hasImages
+          || hasInboundFiles(wecomAppInboundMessage(message, this.#api)))
         && !hasReplyReference(wecomAppInboundMessage(message, this.#api))
         && canAutomaticallySteer(this.#accessPolicy, 'direct', sender),
+      steerMedia: () => wecomAppInboundMessage(message, this.#api),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,

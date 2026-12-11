@@ -853,10 +853,15 @@ export class DingtalkHarnessBridge {
       key, messageId, text: commandText, mode: busyMessageMode,
       onFailure: (error) => this.#finishStatusReaction(statusReaction,
         this.#signal?.aborted || error?.code === 'turn-stopped' ? 'clear' : 'error'),
-      eligible: () => Boolean(sessionWebhook) && addressed && String(message.msgtype).toLowerCase() === 'text'
-        && !hasInboundImages(promptMessage) && !hasInboundFiles(promptMessage)
+      eligible: () => Boolean(sessionWebhook) && addressed
+        && (String(message.msgtype).toLowerCase() === 'text'
+          || hasInboundImages(promptMessage) || hasInboundFiles(promptMessage))
         && !hasReplyReference(promptMessage) && !isDingtalkMenuCommand(commandText)
         && canAutomaticallySteer(this.#accessPolicy, conversationType, sender),
+      steerMedia: () => ({
+        images: promptMessage.images ?? [],
+        files: promptMessage.files ?? [],
+      }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,

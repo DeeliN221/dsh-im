@@ -596,8 +596,8 @@ export class TextHarnessBridge {
         commandText: text, mode: busyMessageMode,
         onFailure: (error) => this.#signal?.aborted || error?.code === 'turn-stopped'
           ? normalized.statusReaction?.clear() : normalized.statusReaction?.error(),
-        eligible: () => normalized.plainText !== false
-          && !hasInboundImages(normalized) && !hasInboundFiles(normalized)
+        eligible: () => (normalized.plainText !== false
+            || hasInboundImages(normalized) || hasInboundFiles(normalized))
           && !hasReplyReference(normalized)
           && canAutomaticallySteer(this.#accessPolicy, normalized.kind,
             [senderId, normalized.senderAlternateId].filter(Boolean)),

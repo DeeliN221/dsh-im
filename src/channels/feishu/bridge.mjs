@@ -1530,10 +1530,14 @@ export class FeishuHarnessBridge {
     }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
-      eligible: () => event.message.message_type === 'text' && !hasImages && !hasFiles
+      eligible: () => (event.message.message_type === 'text' || hasImages || hasFiles)
         && !hasReplyReference(commandMessage) && !isFeishuLocalCommand(commandText)
         && !(NUMBER_REPLY.test(commandText) && this.#menus.has(key))
         && canAutomaticallySteer(this.#accessPolicy, conversationType, senderOpenId(event)),
+      steerMedia: () => ({
+        images: commandMessage.images ?? [],
+        files: commandMessage.files ?? [],
+      }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
       acceptedMessageIds: this.#acceptedMessageIds,
