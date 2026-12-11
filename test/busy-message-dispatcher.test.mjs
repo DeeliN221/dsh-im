@@ -19,7 +19,7 @@ function fixture() {
     harness: { currentBusyMessageMode: () => mode, workspaceSession: () => ({
       steerActiveTurn: async (text) => { calls.push(['steer', text]); return submission.promise; },
     }) },
-    acceptedMessageIds, pendingInteraction: () => pending, isQueued: () => true,
+    acceptedMessageIds, pendingInteraction: () => pending,
     enqueue: ({ alreadyRecorded }) => { calls.push(['queue', alreadyRecorded]); return turn.promise; },
     send: async (text) => { calls.push(['reply', text]); }, logger: { error() {}, warn() {} },
   };
@@ -94,13 +94,14 @@ test('successful steering receipts remain enabled by default and can be suppress
   assert.deepEqual(silent.calls.filter(([op]) => op === 'steer'), [['steer', 'message']]);
 });
 
-test('suppressing the success receipt keeps the queued fallback receipt', async () => {
+test('a refused steer queues silently and never announces the wait', async () => {
   const f = fixture();
   const routed = f.dispatch('fallback', { steerReceipt: false });
   await tick();
   f.submission.resolve(false);
   await tick();
-  assert.equal(f.calls.filter(([op]) => op === 'reply').length, 1);
+  assert.equal(f.calls.filter(([op]) => op === 'reply').length, 0,
+    'queueing has no receipt of its own');
   assert.deepEqual(f.calls.filter(([op]) => op === 'queue'), [['queue', true]]);
   f.turn.resolve();
   await routed;

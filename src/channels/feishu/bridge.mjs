@@ -1543,7 +1543,6 @@ export class FeishuHarnessBridge {
         source: () => ({ channel: 'feishu', senderId: senderOpenId(event),
           chatId: event.message.chat_id, threadId: event.message.thread_id }),
       },
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(event, messageId, key, processingReaction, options),
       send: (reply) => this.#send(event.message.chat_id, reply, { replyTo: messageId }),
       onSteered: () => this.#finishReaction(messageId, processingReaction, 'DONE'),

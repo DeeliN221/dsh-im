@@ -866,7 +866,6 @@ export class DingtalkHarnessBridge {
         source: () => ({ channel: 'dingtalk', senderId: sender, senderName: message.senderNick,
           conversationTitle: message.conversationTitle, chatId: message.conversationId }),
       },
-      isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(message, messageId, sender, key, { ...options, statusReaction }),
       send: (reply) => sessionWebhook && addressed
         ? this.#send(sessionWebhook, reply, this.#atUsersFor(message)) : Promise.resolve(),

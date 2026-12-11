@@ -614,7 +614,6 @@ export class TextHarnessBridge {
               chatId: source?.chatId ?? normalized.conversationId, threadId: source?.threadId };
           },
         },
-        isQueued: () => this.#queues.has(key),
         enqueue: (enqueueOptions) => this.#enqueueMessage(normalized, messageId, senderId, key, enqueueOptions),
         send: (reply) => this.#bot.sendText(normalized.replyTarget, reply),
       }),
