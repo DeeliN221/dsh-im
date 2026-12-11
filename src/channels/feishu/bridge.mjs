@@ -1540,6 +1540,7 @@ export class FeishuHarnessBridge {
       }),
       harness: this.#harness, state: this.#state, status: this.#status,
       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
+      waitingForTurn: () => this.#queues.has(key),
       acceptedMessageIds: this.#acceptedMessageIds,
       pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
       enhancement: {

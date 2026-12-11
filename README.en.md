@@ -268,7 +268,7 @@ Open a bot's **More settings → General**, choose **New messages while a task i
 
 - **Steer (default)**: add ordinary plain text to the current task for the Agent to read at its next step, with a submission receipt. There is no need to type `/steer` each time.
 - **Queue**: process new messages in order after the current task finishes. Waiting is not announced, so a follow-up never answers with a queue receipt instead of doing the work.
-- **Follow-ups that carry a picture or an attachment**: the words and the media join the running task as one supplementary instruction, so the bot answers once; the message waits for the current task only when steering is impossible.
+- **Follow-ups that carry a picture or an attachment**: the words and the media join the running task as one supplementary instruction, so the bot answers once, and messages the platform splits out of one send (a picture, then its text) fold into the same turn. The message waits for the current task only when steering is impossible.
 
 When idle, messages start a task normally. Images, files, voice messages, and quoted replies keep their existing handling. Group mention rules and permissions still apply; automatic steering requires `/steer` permission. Both modes retain `/steer <additional instruction>` for manual steering.
 

@@ -8,6 +8,9 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Changed / 变更
 
+- 同一次发送被平台拆成多条消息时不再另起一轮：一条消息到达时若这条聊天上的上一条消息仍在准备中（例如图片还在下载或暂存），追问会在约 1.5 秒内等到那一轮打开后作为插话并入，仍无法并入才排队。13 个渠道共用同一套逻辑；准备耗时超过等待窗口的重媒体仍可能分成两轮。
+  When the platform delivers one user action as several messages, the follow-up no longer opens a second turn: while this chat's previous message is still being prepared (a picture still downloading or being staged), the follow-up waits up to about 1.5 seconds for that turn to open and steers into it, and only queues when it still cannot join. All 13 channels share the logic; a heavier payload that takes longer to prepare can still end up as two turns.
+
 - 忙碌时的追问带图片或附件时，改为一轮处理：图片/附件与随行文字作为一条插话注入正在运行的回合（媒体走 Host 的附件准入），不再拆成第二条消息单独成轮、单独回答。13 个渠道的插话资格同步放开媒体（纯文字资格不变）；媒体插话被 Host 拒绝（例如模型不支持图片）时静默退回排队，不报错。留待后续：同一用户几秒内连发的多条消息仍按条处理，未做发射前折窗合并。
   A follow-up that carries a picture or an attachment now steers as one message: the media and the words sent with it join the running turn together through the Host's attachment admission, instead of becoming a second message with its own turn and answer. Media is admitted as steering input on all 13 channels (the plain-text rules are unchanged); when the Host refuses the media (for example a model without image input) the message falls back to the ordinary queue without an error. Still open: several messages one user sends within a few seconds are handled one by one; no pre-dispatch coalescing window yet.
 
