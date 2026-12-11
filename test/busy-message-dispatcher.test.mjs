@@ -133,6 +133,53 @@ test('a refused steer queues silently and never announces the wait', async () =>
   await routed;
 });
 
+function waitFixture({ waiting, outcomes }) {
+  const dispatcher = new BusyMessageDispatcher();
+  const seen = new Set();
+  const calls = [];
+  let attempt = 0;
+  const task = dispatcher.dispatch({
+    key: 'chat', messageId: 'two', text: 'sent with the picture', eligible: true,
+    status: {},
+    state: { sessionFor: () => 'session', hasSeen: (id) => seen.has(id), markSeen: async (id) => { seen.add(id); } },
+    harness: { currentBusyMessageMode: () => 'steer', workspaceSession: () => ({
+      steerActiveTurn: async () => {
+        calls.push(['steer', attempt]);
+        const outcome = outcomes[Math.min(attempt, outcomes.length - 1)];
+        attempt += 1;
+        return outcome;
+      },
+    }) },
+    acceptedMessageIds: new Map(), pendingInteraction: () => false,
+    steerWaitIntervalMs: 1, steerWaitAttempts: 4,
+    waitingForTurn: () => waiting,
+    enqueue: () => { calls.push(['queue']); return Promise.resolve(); },
+    send: async () => { calls.push(['send']); },
+  });
+  return { calls, task, attempts: () => attempt };
+}
+
+test('a follow-up waits for the turn of the earlier message instead of queueing', async () => {
+  const f = waitFixture({ waiting: true, outcomes: [false, false, true] });
+  await f.task;
+  assert.equal(f.attempts(), 3, 'kept trying while the earlier message was still in flight');
+  assert.deepEqual(f.calls.filter(([op]) => op === 'queue'), [], 'never fell back to a second turn');
+});
+
+test('nothing in flight means no wait and an immediate queue', async () => {
+  const f = waitFixture({ waiting: false, outcomes: [false] });
+  await f.task;
+  assert.equal(f.attempts(), 1);
+  assert.deepEqual(f.calls.filter(([op]) => op === 'queue'), [['queue']]);
+});
+
+test('an exhausted wait still falls back to the queue exactly once', async () => {
+  const f = waitFixture({ waiting: true, outcomes: [false] });
+  await f.task;
+  assert.equal(f.attempts(), 5, 'the first attempt plus the bounded wait');
+  assert.deepEqual(f.calls.filter(([op]) => op === 'queue'), [['queue']]);
+});
+
 test('shutdown releases accepted messages without submitting or enqueueing pending routing work', async () => {
   const f = fixture();
   const controller = new AbortController();

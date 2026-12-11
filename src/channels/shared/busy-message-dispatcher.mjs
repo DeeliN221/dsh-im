@@ -22,7 +22,8 @@ export class BusyMessageDispatcher {
   dispatch({
     key, messageId, text, commandText = text, eligible, harness, state, status,
     control, signal, enhancement, pendingInteraction, acceptedMessageIds,
-    mode = harness.currentBusyMessageMode?.(), onFailure, steerMedia,
+    mode = harness.currentBusyMessageMode?.(), onFailure, steerMedia, waitingForTurn,
+    steerWaitIntervalMs = 300, steerWaitAttempts = 5,
     enqueue, send, logger = console, onSteered, onError, steerReceipt = true,
   }) {
     // Read once, before any await: a settings change cannot reinterpret this input.
@@ -53,6 +54,11 @@ export class BusyMessageDispatcher {
       await Promise.resolve().then(() => send(messageFailureText(failure))).catch(() => undefined);
     };
     const queue = (alreadyRecorded = false) => ({ completion: enqueue({ alreadyRecorded }) });
+    const submitSteer = () => steerMessage(text, harness, state, key, {
+      signal, control, enhancement, pendingInteraction: pendingInteraction(), bestEffort: true,
+      ...(images.length > 0 || files.length > 0 ? { media: { images, files } } : {}),
+    });
+    const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
     const route = async () => {
       signal?.throwIfAborted();
       if (!steer || pendingInteraction()) return queue();
@@ -61,10 +67,22 @@ export class BusyMessageDispatcher {
       status.messagesReceived = (status.messagesReceived ?? 0) + 1;
       status.lastMessageAt = new Date().toISOString();
       signal?.throwIfAborted();
-      const submitted = await steerMessage(text, harness, state, key, {
-        signal, control, enhancement, pendingInteraction: pendingInteraction(), bestEffort: true,
-        ...(images.length > 0 || files.length > 0 ? { media: { images, files } } : {}),
-      });
+      let submitted = await submitSteer();
+      // One user action often arrives as several messages (a picture, then the
+      // words typed with it). While this chat's earlier message is still being
+      // prepared, its turn is about to open: wait for it and steer into that
+      // turn instead of queueing a second one, so the pair is answered once.
+      // Waiting only pays off when this Harness can hand out session handles at
+      // all; a fixture or adapter without them can never accept a steer.
+      const steerPossible = typeof harness?.workspaceSession === 'function';
+      for (let attempt = 0;
+        steerPossible && !submitted && attempt < steerWaitAttempts && waitingForTurn?.() === true;
+        attempt += 1) {
+        await sleep(steerWaitIntervalMs);
+        signal?.throwIfAborted();
+        if (pendingInteraction()) return queue(true);
+        submitted = await submitSteer();
+      }
       if (!submitted) return queue(true);
       // Submission is final even if its receipt fails.
       if (steerReceipt) await send(t('已提交补充指令，Agent 会在下一步读取。'));
