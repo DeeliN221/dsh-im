@@ -57,7 +57,7 @@ export class BusyMessageDispatcher {
       status.lastMessageAt = new Date().toISOString();
       signal?.throwIfAborted();
       const submitted = await steerMessage(text, harness, state, key, {
-        signal, control, enhancement, pendingInteraction: pendingInteraction(),
+        signal, control, enhancement, pendingInteraction: pendingInteraction(), bestEffort: true,
       });
       if (!submitted) return queue(true);
       // Submission is final even if its receipt fails.

@@ -6,6 +6,11 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+### Changed / 变更
+
+- 机器人忙碌时收到的普通消息默认改为「插话」：直接注入当前回合、Agent 在下一步读取，不必再靠 `/steer` 前缀才能插话。`/steer` 命令本身不变，仍可手动插话，微信通道维持静默回执。逐机器人的「排队／插话」设置保留，但持久化语义反转为只记录例外：默认不落盘，只有显式选回「排队」才写入 `busyMessageModes`；Discord、钉钉、Telegram 的运行时兜底默认值同步改为 steer。升级影响：从未单独改过该设置的机器人会从排队变为插话；旧文档里的 `steer` 记录读出来与新默认等价（读取时不改写文件，下次保存时自然消失）；要保留排队的机器人需手动选「排队」——这一项无法自动迁移，因为旧默认从不落盘，显式排队与从未设置无法区分。
+  Ordinary messages that arrive while a bot is busy now steer by default: they join the running turn for the Agent to read at its next step instead of queueing behind it, so nobody needs the `/steer` prefix to steer, and the `/steer` command itself is unchanged (WeChat still keeps its silent steer receipt). The per-bot Queue/Steer setting stays, with inverted persistence semantics: steering is the default and leaves no field in the document, `busyMessageModes` records only an explicit queue opt-in, and the runtime fallbacks on Discord, DingTalk, and Telegram follow the same default. Upgrade impact: a bot that never changed this setting moves from queueing to steering; a legacy stored `steer` record reads as the equivalent of the new default (never rewritten on read, dropped by the next save); a bot that should keep queueing needs the setting switched by hand, which cannot be migrated automatically because the old default was never persisted, leaving an explicit queue choice indistinguishable from no choice.
+
 ## [5.12.1-zzl.1]
 
 ### Fixed / 修复

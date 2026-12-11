@@ -72,12 +72,12 @@ for (const channel of ['wecom', 'weixin', 'feishu', 'dingtalk', 'qq', 'slack', '
     assert.equal(stateLoads, 2);
     assert.equal(Object.hasOwn(harnessOptions, 'contextEnhancement'), false);
     assert.equal(Object.hasOwn(harnessOptions, 'source'), false);
-    assert.equal(runtimes[0].harness.currentBusyMessageMode(), 'queue');
-    await production.controller.updateBusyMessageMode(botIds[0], 'steer');
     assert.equal(runtimes[0].harness.currentBusyMessageMode(), 'steer');
-    assert.equal(runtimes[1].harness.currentBusyMessageMode(), 'queue');
     await production.controller.updateBusyMessageMode(botIds[0], 'queue');
     assert.equal(runtimes[0].harness.currentBusyMessageMode(), 'queue');
+    assert.equal(runtimes[1].harness.currentBusyMessageMode(), 'steer');
+    await production.controller.updateBusyMessageMode(botIds[0], 'steer');
+    assert.equal(runtimes[0].harness.currentBusyMessageMode(), 'steer');
     const provider = runtimes[0].contextEnhancement;
     assert.equal(provider.botId, botIds[0]);
     assert.equal(provider.getSettings(), DEFAULT_CONTEXT_ENHANCEMENT_CONFIG);

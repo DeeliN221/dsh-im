@@ -18,15 +18,17 @@ function requestOptions(signal) {
   return signal ? { signal } : {};
 }
 
-function boundSession(harness, state, key) {
+function boundSession(harness, state, key, { strict = true } = {}) {
   if (typeof state?.sessionFor !== 'function') return null;
   const sessionId = state.sessionFor(key);
   if (typeof sessionId !== 'string' || !sessionId) return null;
   if (typeof harness?.workspaceSession !== 'function') {
+    if (!strict) return null;
     throw new TypeError('Harness does not support workspace sessions');
   }
   const session = harness.workspaceSession(sessionId, key);
   if (!session || typeof session !== 'object') {
+    if (!strict) return null;
     throw new TypeError('Harness returned an invalid workspace session');
   }
   return session;
@@ -38,13 +40,17 @@ export function isControlCommand(text) {
 
 // Shared by explicit /steer and ordinary messages configured to steer. A false
 // result guarantees no submission; exceptions must never trigger a second ask.
+// `bestEffort` is for automatic steering only: a Harness that cannot steer at
+// all declines the injection instead of failing the message, which then takes
+// the ordinary queue that an explicit /steer still reports as an error.
 export async function steerMessage(text, harness, state, key, {
-  signal, control, enhancement, pendingInteraction = false,
+  signal, control, enhancement, pendingInteraction = false, bestEffort = false,
 } = {}) {
   if (pendingInteraction) return false;
-  const session = boundSession(harness, state, key);
+  const session = boundSession(harness, state, key, { strict: !bestEffort });
   if (!session) return false;
   if (typeof session.steerActiveTurn !== 'function') {
+    if (bestEffort) return false;
     throw new TypeError('Harness session does not support steering active turns');
   }
   const steering = enhancement

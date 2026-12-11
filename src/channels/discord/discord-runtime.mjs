@@ -912,7 +912,7 @@ export class DiscordRuntime {
         this.#contextEnhancement,
         message.guild_id ? 'group' : 'direct',
       );
-      const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'queue';
+      const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'steer';
       const pendingRoute = resolveDiscordMessageRoute(message, this.#config.platformId, {
         api: this.#api,
         channel: this.#channels.get(String(message.channel_id)),

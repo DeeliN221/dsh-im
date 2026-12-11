@@ -22,7 +22,7 @@ test('general settings auto-saves changes, rolls back failures, and blocks edits
   let finishSave;
   const view = await mount(t, async (endpoint, payload) => {
     calls.push({ endpoint, payload });
-    if (endpoint === 'connection.status') return result('one', undefined);
+    if (endpoint === 'connection.status') return result('one', 'queue');
     if (fail) return { ok: false, error: { message: 'disk full' } };
     return new Promise((resolve) => { finishSave = () => resolve(result('one', payload.busyMessageMode)); });
   });
