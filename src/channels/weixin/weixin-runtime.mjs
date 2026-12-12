@@ -124,6 +124,7 @@ export class WeixinRuntime {
   #startContext = {};
   #replyTimeoutMs;
   #maxMessageChars;
+  #inboundMergeWindowMs;
   #startRetryDelaysMs;
   #status = createWeixinRuntimeStatus();
   #bridge = null;
@@ -143,6 +144,7 @@ export class WeixinRuntime {
     diagnostics,
     replyTimeoutMs = 600_000,
     maxMessageChars = DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
+    inboundMergeWindowMs = 0,
     startRetryDelaysMs,
   }) {
     if (!api || !config || !token || !harness || !state) {
@@ -159,6 +161,7 @@ export class WeixinRuntime {
     this.#diagnostics = diagnostics ?? createWeixinDiagnostics({ logger });
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#maxMessageChars = maxMessageChars;
+    this.#inboundMergeWindowMs = inboundMergeWindowMs;
     this.#startRetryDelaysMs = startRetryDelays(startRetryDelaysMs);
   }
 
@@ -206,6 +209,7 @@ export class WeixinRuntime {
         logger: this.#logger,
         replyTimeoutMs: this.#replyTimeoutMs,
         maxMessageChars: this.#maxMessageChars,
+        inboundMergeWindowMs: this.#inboundMergeWindowMs,
         signal,
       });
       this.#status.ready = true;
