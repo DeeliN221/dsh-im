@@ -207,6 +207,10 @@ export async function createProductionController(ctx, config = {}, internals = {
         }),
         replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
         maxMessageChars: config.maxMessageChars ?? DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
+        // One WeChat send can only carry one kind of content, so a user's
+        // "picture, then the words about it" arrives as two messages. Fold
+        // whatever lands inside this window into the same prompt.
+        inboundMergeWindowMs: config.inboundMergeWindowMs ?? 800,
         logger: {
           error: (...args) => logger.error?.(`[${botId}]`, ...args),
           warn: (...args) => logger.warn?.(`[${botId}]`, ...args),

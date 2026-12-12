@@ -8,6 +8,9 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Changed / 变更
 
+- 微信把一次发送拆成多条消息时（微信每条消息只能带一种内容：图片一条、文字一条），在 `inboundMergeWindowMs`（默认 800 毫秒）窗口内合并成一段 prompt、只回答一次；窗口按最后一条消息重新计时。命令、带引用的消息、交互答复不参与合并；合并后的消息沿用最后一条的回复通道。窗口设为 0 可关闭。
+  When WeChat delivers one send action as several messages (a message can only carry one content kind: the picture, then the words), everything that lands inside `inboundMergeWindowMs` (default 800 ms, re-armed by each newer part) folds into a single prompt and one answer. Commands, quoted messages and interaction answers never fold, and the merged message replies through the newest part's channel. Setting the window to 0 disables folding.
+
 - 同一次发送被平台拆成多条消息时不再另起一轮：一条消息到达时若这条聊天上的上一条消息仍在准备中（例如图片还在下载或暂存），追问会在约 1.5 秒内等到那一轮打开后作为插话并入，仍无法并入才排队。13 个渠道共用同一套逻辑；准备耗时超过等待窗口的重媒体仍可能分成两轮。
   When the platform delivers one user action as several messages, the follow-up no longer opens a second turn: while this chat's previous message is still being prepared (a picture still downloading or being staged), the follow-up waits up to about 1.5 seconds for that turn to open and steers into it, and only queues when it still cannot join. All 13 channels share the logic; a heavier payload that takes longer to prepare can still end up as two turns.
 

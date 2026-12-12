@@ -3009,3 +3009,50 @@ test('Weixin keeps one send that carries text and pictures as a single prompt', 
     .join('\n');
   assert.match(text, /这个报错怎么处理？/);
 });
+
+test('Weixin folds the messages of one send action into a single prompt', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-merge');
+  const asks = [];
+  const image = { name: 'image', load: async () => ({ data: Buffer.from([1, 2, 3]), mediaType: 'image/png' }) };
+  const bridge = new WeixinHarnessBridge({
+    api: {
+      sendText: async () => ({ messageId: 'merge-answer' }),
+      inboundImages: () => [image],
+      inboundFiles: () => [],
+    },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    inboundMergeWindowMs: 30,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, content, options) => {
+        asks.push({ content, images: options?.images ?? [] });
+        return '合并完成';
+      },
+    },
+    state: fixture.state,
+  });
+
+  await bridge.accept({
+    message_id: 'merge-image',
+    message_type: 1,
+    from_user_id: 'owner-user',
+    context_token: 'context-merge-1',
+    item_list: [{ type: 3, image_item: { media: { url: 'https://cdn.weixin.qq.com/image' } } }],
+  });
+  await bridge.accept({
+    message_id: 'merge-text',
+    message_type: 1,
+    from_user_id: 'owner-user',
+    context_token: 'context-merge-2',
+    item_list: [{ type: 1, text_item: { text: '这个报错怎么处理？' } }],
+  });
+
+  await eventually(() => asks.length === 1);
+  assert.equal(asks.length, 1, 'one send action is one turn');
+  assert.equal(asks[0].images.length, 1, 'the picture and the words share one prompt');
+  const text = asks[0].content.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
+  assert.match(text, /这个报错怎么处理？/);
+});

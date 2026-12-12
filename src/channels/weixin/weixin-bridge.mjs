@@ -326,6 +326,9 @@ export class WeixinHarnessBridge {
   #replyTimeoutMs;
   #maxMessageChars;
   #typingKeepaliveMs;
+  #inboundMergeWindowMs;
+  #inboundBatches = new Map();
+  #mergedMessages = new WeakSet();
   #signal;
   #queues = new Map();
   #busyMessages = new BusyMessageDispatcher();
@@ -360,6 +363,7 @@ export class WeixinHarnessBridge {
     replyTimeoutMs = 600_000,
     maxMessageChars = DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
     typingKeepaliveMs = DEFAULT_TYPING_KEEPALIVE_MS,
+    inboundMergeWindowMs = 0,
     signal,
   }) {
     if (!api || typeof api.sendText !== 'function') throw new TypeError('Weixin API is required');
@@ -367,6 +371,9 @@ export class WeixinHarnessBridge {
     if (!harness || !state) throw new TypeError('Harness client and state store are required');
     if (!Number.isFinite(typingKeepaliveMs) || typingKeepaliveMs <= 0) {
       throw new TypeError('typingKeepaliveMs must be a positive number');
+    }
+    if (!Number.isFinite(inboundMergeWindowMs) || inboundMergeWindowMs < 0) {
+      throw new TypeError('inboundMergeWindowMs must be a non-negative number');
     }
     this.#api = api;
     this.#baseUrl = baseUrl;
@@ -381,6 +388,7 @@ export class WeixinHarnessBridge {
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#maxMessageChars = maxMessageChars;
     this.#typingKeepaliveMs = typingKeepaliveMs;
+    this.#inboundMergeWindowMs = inboundMergeWindowMs;
     this.#signal = signal;
     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
@@ -560,6 +568,12 @@ export class WeixinHarnessBridge {
       pending.queue = current;
       return current;
     }
+    // One send action that the platform delivers as several messages (a
+    // picture, then the words typed with it) is merged back into a single
+    // prompt inside one short window: the user sends once and is answered once.
+    if (this.#shouldMergeInbound(message)) {
+      return this.#bufferInbound(message, key);
+    }
     return this.#busyMessages.dispatch({
       key, messageId, text: commandText,
       eligible: () => (isNativeWeixinText(message)
@@ -585,6 +599,88 @@ export class WeixinHarnessBridge {
       steerReceipt: false,
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),
     });
+  }
+
+  /**
+   * Whether this message belongs to the current send action: only plain
+   * conversation input is foldable. Commands, quota replies and interaction
+   * answers were already routed before this point and never reach here.
+   */
+  #shouldMergeInbound(message) {
+    if (!(this.#inboundMergeWindowMs > 0)) return false;
+    if (this.#mergedMessages.has(message)) return false;
+    if (this.#signal?.aborted) return false;
+    if (extractWeixinReplyReference(message)) return false;
+    // A slash command is never part of a conversation batch, even when the
+    // bridge above did not consume it.
+    const text = extractWeixinText(message);
+    if (text && text.startsWith('/')) return false;
+    return true;
+  }
+
+  /** Hold one message of the open send action; the last part arms the window. */
+  #bufferInbound(message, key) {
+    const batch = this.#inboundBatches.get(key) ?? { parts: [], timer: null };
+    batch.parts.push(message);
+    if (batch.timer) clearTimeout(batch.timer);
+    const timer = setTimeout(() => {
+      void this.#flushInboundBatch(key).catch((error) => {
+        this.#status.lastError = error?.message ?? String(error);
+        this.#logger.warn?.('[dsh-weixin] failed to merge inbound messages:', error);
+      });
+    }, this.#inboundMergeWindowMs);
+    timer.unref?.();
+    batch.timer = timer;
+    this.#inboundBatches.set(key, batch);
+    return Promise.resolve();
+  }
+
+  /** Fold the collected parts into one inbound message and process it once. */
+  async #flushInboundBatch(key) {
+    const batch = this.#inboundBatches.get(key);
+    if (!batch) return;
+    this.#inboundBatches.delete(key);
+    if (batch.timer) clearTimeout(batch.timer);
+    const parts = batch.parts;
+    if (parts.length === 0) return;
+    const merged = this.#mergeInboundBatch(parts);
+    for (const part of parts) {
+      const id = weixinMessageId(part);
+      if (!id) continue;
+      this.#acceptedMessageIds.delete(id);
+      await Promise.resolve(this.#state.markSeen?.(id)).catch(() => undefined);
+    }
+    if (this.#signal?.aborted) return;
+    this.#mergedMessages.add(merged);
+    await this.accept(merged);
+  }
+
+  /**
+   * Rebuild one message out of the parts: the words of every part in order,
+   * then every picture and file. The last part supplies the reply context, so
+   * answers still go to the newest message of the send action.
+   */
+  #mergeInboundBatch(parts) {
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    const texts = [];
+    const items = [];
+    for (const part of parts) {
+      const text = extractWeixinText(part);
+      if (text) texts.push(text);
+      for (const item of part.item_list ?? []) {
+        // Speech arrives as a transcription in the text above; the audio item
+        // itself never carried anything the prompt can use.
+        if (item?.type === 1 || item?.type === 3) continue;
+        items.push(item);
+      }
+    }
+    if (texts.length > 0) items.unshift({ type: 1, text_item: { text: texts.join('\n') } });
+    return {
+      ...last,
+      message_id: `${weixinMessageId(first)}+${weixinMessageId(last)}`,
+      item_list: items,
+    };
   }
 
   #enqueueMessage(message, messageId, key, {
@@ -725,7 +821,14 @@ export class WeixinHarnessBridge {
     return true;
   }
 
+  async #flushAllInboundBatches() {
+    for (const key of [...this.#inboundBatches.keys()]) {
+      await this.#flushInboundBatch(key).catch(() => undefined);
+    }
+  }
+
   async waitForIdle() {
+    await this.#flushAllInboundBatches();
     await this.#busyMessages.whenIdle();
     await Promise.allSettled([
       ...this.#queues.values(),
@@ -740,6 +843,10 @@ export class WeixinHarnessBridge {
   }
 
   async close() {
+    for (const batch of this.#inboundBatches.values()) {
+      if (batch.timer) clearTimeout(batch.timer);
+    }
+    this.#inboundBatches.clear();
     this.#deferred.close();
     this.#typingClosed = true;
     await this.#stopTyping({ signal: AbortSignal.timeout(5_000) });
