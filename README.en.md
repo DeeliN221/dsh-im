@@ -312,6 +312,12 @@ DSH versions supporting global panels show **IM bots** in the left sidebar, usin
 
 [Read the access modes guide](docs/access-modes.md)
 
+### Private chat steward
+
+Once the task center enables the steward, the site owner can open **Dispatch** and select a WeChat, Feishu, WeCom bot, or WeCom app account. Send the one-time command `绑定管家 <code>` in the corresponding direct chat. Verify the sender and matching code on the web before confirming. Keep the code private. Group chats cannot bind an account.
+
+The local steward receives chat identifiers, messages, reply references, and access to attachment loaders. The task center shows the site owner the account identifiers for pending and confirmed bindings. Depending on site permissions, a bound user can start tasks, add instructions, or check progress. Notifications go only to the originating direct chat. If delivery is uncertain, send `查询 #<task number>`. Bind again after switching bot accounts.
+
 ## Checking and installing updates
 
 [Read the update-checking and installation guide](docs/checking-and-installing-updates.md)
@@ -394,7 +400,7 @@ Startup configuration validation failures also include `file`, `field`, and `iss
 - Follows the DeepSeek Harness language preference and switches the settings UI live between Chinese and English. Bot chat messages, command help, and the Telegram command menu follow the same interface language and switch live, with Chinese always as the fallback so untranslated text is sent verbatim.
 - Uses logos for WeChat, Feishu, DingTalk, WeCom, QQ, Slack, Telegram, Discord, WhatsApp, iMessage, Matrix, and AI Office navigation without enable/disable switches.
 - Keeps RPC endpoints, credentials, connection supervision, and session mappings isolated by IM channel; the Office Connector separately owns Device credentials, Job leases, approval waits, and concurrency limits.
-- RPC responses expose QR codes, the public Slack manifest, redacted status, and saved access policy data. The Host keeps manually entered credentials and raw platform identifiers out of RPC responses.
+- IM settings RPC responses expose QR codes, the public Slack manifest, redacted status, and saved access policy data. The Host keeps manually entered credentials and other raw platform identifiers out of IM settings responses.
 
 ## Local development
 

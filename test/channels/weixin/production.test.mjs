@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 
+import { createStewardRuntime } from '../../../plugin-src/host/steward.mjs';
 import { createProductionController } from '../../../plugin-src/host/channels/weixin/production.mjs';
 import { createWeixinRpcHandler, installWeixinRpc, WEIXIN_ENDPOINTS } from '../../../plugin-src/host/channels/weixin/rpc.mjs';
 import { deriveWeixinBotIdentity, WeixinConfigStore } from '../../../src/channels/weixin/config-store.mjs';
@@ -324,6 +325,10 @@ test('production management rebinding stays in one Weixin conversation and route
       assert.equal(sessionId, 'session-next');
       return true;
     }
+    async steerActiveTurn(sessionId) {
+      assert.equal(sessionId, 'session-next');
+      return false; // No active turn. The bridge must open a new one in this session.
+    }
     async ask(sessionId, prompt) {
       asked.push({ sessionId, prompt });
       return 'rebound reply';
@@ -406,6 +411,119 @@ test('production management rebinding stays in one Weixin conversation and route
     message_id: 'next-inbound', message_type: 1, from_user_id: bot.ownerUserId,
     context_token: 'context-next-inbound', item_list: [{ type: 1, text_item: { text: 'next prompt' } }],
   });
+  // The production bridge can buffer one send action before routing it.
+  await runtime.bridge.waitForIdle();
   assert.deepEqual(asked, [{ sessionId: 'session-next', prompt: 'next prompt' }]);
   assert.deepEqual(sent, ['rebound reply']);
+});
+
+test('Weixin production uses the running account and the original private recipient for steward replies and notices',
+  {timeout: 10000}, async t => {
+    const dataDir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-weixin-steward-'));
+    const accountId = 'fixture-weixin';
+    const ownerUserId = 'fixture-owner@im.wechat';
+    const bot = {...deriveWeixinBotIdentity(accountId), accountId, ownerUserId, baseUrl: 'https://ilinkai.weixin.qq.com/'};
+    const configs = await new WeixinConfigStore(join(dataDir, 'config.json')).load();
+    await configs.save(bot);
+    const steward = createStewardRuntime();
+    const received = [], sent = [], receipts = [];
+    const ready = Promise.withResolvers();
+    const delivered = Promise.withResolvers();
+    const inbound = [ready, delivered];
+    const stop = new AbortController();
+    const detach = steward.attach({receive(message) {
+      received.push(message);
+      return {handled: true, reply: '确认', onSent(ids) { receipts.push(ids); inbound[receipts.length - 1].resolve(); }};
+    }});
+    const command = '绑定管家 0123456789abcdef12345678';
+    let poll = 0;
+    const api = {
+      beginLogin() {}, pollLogin() {}, async notifyStart() {}, async notifyStop() {},
+      async getUpdates({signal}) {
+        const index = poll++;
+        if (index > 1) return new Promise(resolve => {
+          if (signal.aborted) return resolve({});
+          signal.addEventListener('abort', () => resolve({}), {once: true});
+        });
+        if (index === 1) await Promise.race([ready.promise, new Promise(resolve => {
+          stop.signal.addEventListener('abort', resolve, {once: true});
+        })]);
+        const message = {message_id: `message-${index}`, message_type: 1, from_user_id: ownerUserId,
+          context_token: `context-${index}`, item_list: [{type: 1, text_item: {text: index ? '报价比到哪了' : command}}]};
+        const group = {...message, message_id: `group-${index}`, group_id: 'room'};
+        return {msgs: [group, message, message]};
+      },
+      async sendText({toUserId, text, contextToken, retryNetworkError}) {
+        assert.equal(retryNetworkError, false);
+        sent.push({toUserId, text, contextToken});
+        return {messageId: `reply-${sent.length}`};
+      },
+    };
+    class Harness {
+      async ensureRunning() {}
+      stopManagedProcess() {}
+    }
+    const ctx = {
+      credentials: { resolve: async () => ({value: 'test-login'}), async set() {}, async unset() {} },
+      typertGateway: { invoke() {}, stream() {} },
+      logger: {error: delivered.reject, warn() {}, info() {}, debug() {}},
+    };
+    let production;
+    t.after(async () => {
+      stop.abort();
+      await production?.close();
+      detach();
+      assert.equal(await realpath(dataDir), dataDir);
+      await rm(dataDir, {recursive: true, force: true});
+    });
+    production = await createProductionController(ctx, {dataDir, workspace: dataDir, steward}, {
+      api, HarnessClient: Harness,
+      createConnectionSupervisor: () => ({ready: Promise.resolve(), start() { return this; }, async close() {}}),
+    });
+    await production.controller.initialize();
+    await delivered.promise;
+    const [endpoint] = await steward.stewardEndpoints();
+    assert.equal(endpoint.channel, 'weixin');
+    assert.equal(endpoint.botId, bot.botId);
+    assert.equal(endpoint.account, received[0].account);
+    assert.deepEqual(received.map(m => [m.messageId, m.senderId, m.chatId, m.text]), [
+      ['message-0', ownerUserId, ownerUserId, command], ['message-1', ownerUserId, ownerUserId, '报价比到哪了'],
+    ]);
+    assert.deepEqual(receipts, [['reply-1'], ['reply-2']]);
+    const route = await steward.stewardRoute('weixin', bot.botId, endpoint.account, ownerUserId, ownerUserId);
+    assert.deepEqual(await steward.sendSteward(route, '已完成'), {status: 'sent', messageIds: ['reply-3']});
+    assert.deepEqual(sent, ['确认', '确认', '已完成'].map((text, i) => ({
+      text, toUserId: ownerUserId, contextToken: i ? 'context-1' : 'context-0',
+    })));
+    await production.close();
+    production = undefined;
+    assert.deepEqual(await steward.stewardEndpoints(), []);
+    assert.equal(steward.canSteward(route), false);
+  });
+
+test('Weixin grants a new allowance per private message and drops the rest of a revoked reply', async t => {
+  const sent = [], receipts = [], seen = new Set();
+  let allowed = true;
+  const bridge = new WeixinHarnessBridge({
+    api: {async sendText({text, retryNetworkError}) {
+      sent.push([text, retryNetworkError]);
+      if (text === 'part') allowed = false;
+      return {messageId: `id-${sent.length}`};
+    }},
+    baseUrl: 'https://ilinkai.weixin.qq.com/', token: 'login', ownerUserId: 'owner',
+    state: {hasSeen: id => seen.has(id), markSeen: async id => seen.add(id)},
+    harness: {}, maxMessageChars: 4, logger: {warn() {}},
+    steward: {receive: ({text}) => ({handled: true, reply: text,
+      isAuthorized: () => allowed, onSent: ids => receipts.push(ids)})},
+  });
+  t.after(() => bridge.close());
+  const incoming = (id, text) => ({message_id: String(id), message_type: 1, from_user_id: 'owner',
+    item_list: [{type: 1, text_item: {text}}]});
+  for (let id = 1; id <= 15; id++) await bridge.accept(incoming(id, 'ok'));
+  await bridge.accept(incoming(16, 'partmore'));
+  await bridge.accept(incoming(16, 'partmore'));
+  assert.equal(sent.length, 16);
+  assert.deepEqual(sent.at(-1), ['part', false]);
+  assert.equal(receipts.length, 15);
+  assert.equal(seen.size, 16);
 });

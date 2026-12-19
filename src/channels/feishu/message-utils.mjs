@@ -644,6 +644,24 @@ export function extractInboundMessage(event, client) {
   };
 }
 
+/** Leave room for the Feishu request envelope and count JSON escaping without splitting code points. */
+export function* splitStewardText(text) {
+  const maxBytes = 17_500;
+  let chunk = '';
+  let bytes = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (bytes + size > maxBytes) {
+      yield chunk;
+      chunk = '';
+      bytes = 0;
+    }
+    chunk += char;
+    bytes += size;
+  }
+  if (chunk) yield chunk;
+}
+
 export function splitText(text, maxChars = 9000) {
   if (text.length <= maxChars) return [text];
   const chunks = [];

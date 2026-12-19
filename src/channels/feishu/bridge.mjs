@@ -16,6 +16,7 @@ import {
   isTopicKey,
   managedTopicKey,
   managedTopicRoot,
+  splitStewardText,
   splitText,
   stripLocalImageMarkdown,
 } from './message-utils.mjs';
@@ -101,6 +102,9 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { isSharedLocalCommand } from '../shared/command-permission.mjs';
+import {
+  deliverStewardReply, isStewardBindingCommand, normalizeStewardAttachments, normalizeStewardReplyTo, routeToSteward,
+} from '../shared/steward-inbound.mjs';
 import {
   MENU_PAGE_SIZE,
   PRESET_FOLLOW_DEFAULT_SENTINEL,
@@ -642,6 +646,7 @@ export class FeishuHarnessBridge {
   #groupHistory;
   #groupHistoryScope;
   #accessPolicy;
+  #steward;
   #queues = new Map();
   #busyMessages = new BusyMessageDispatcher();
   #batchInputs = new BatchInputManager();
@@ -778,6 +783,7 @@ export class FeishuHarnessBridge {
     groupHistory,
     groupHistoryScope = 'feishu',
     accessPolicy,
+    steward,
     status,
     allowedSenderOpenIds = new Set(),
     botId,
@@ -842,6 +848,7 @@ export class FeishuHarnessBridge {
     this.#groupHistory = groupHistory;
     this.#groupHistoryScope = groupHistoryScope;
     this.#accessPolicy = accessPolicy;
+    this.#steward = steward;
     this.#status = status;
     this.#allowedSenderOpenIds = allowedSenderOpenIds;
     this.#botId = nonEmptyString(botId);
@@ -1203,6 +1210,7 @@ export class FeishuHarnessBridge {
 
   accept(event) {
     if (!this.#groupHistory || event?.message?.chat_type !== 'group') return this.#accept(event);
+    if (isStewardBindingCommand(extractInboundMessage(event, this.#client).content)) return this.#accept(event);
     const content = extractInboundMessage({ ...event, message: { ...event.message, mentions: [] } }, this.#client);
     const message = { ...content, kind: 'group', senderId: senderOpenId(event),
       senderIsBot: isBotSender(event) };
@@ -1269,26 +1277,24 @@ export class FeishuHarnessBridge {
     const hasFiles = hasInboundFiles(commandMessage);
     const conversationType = event.message.chat_type === 'p2p' ? 'direct'
       : event.message.chat_type === 'group' ? 'group' : null;
+    const binding = isStewardBindingCommand(commandText);
+    const senderId = strictSenderOpenId(event);
+    const chatId = nonEmptyString(event.message.chat_id);
+    const direct = conversationType === 'direct' && event.sender?.sender_type === 'user' && senderId && chatId;
+    if (binding && !direct) {
+      this.#acceptedMessageIds.set(messageId, null);
+      return this.#finishAccessDecision(event, messageId, { reason: 'not-private' });
+    }
+    const localCommand = isSharedLocalCommand(commandText, { hasImages, hasFiles })
+      || isFeishuLocalCommand(commandText, { hasImages, hasFiles })
+      || (!hasImages && !hasFiles && NUMBER_REPLY.test(commandText) && this.#menus.has(key))
+      // A bare mention opens the same workspace and session menu as /m.
+      || isBareMentionMenuRequest(event, commandText, {
+        hasImages, hasFiles, hasReply: hasReplyReference(commandMessage),
+      });
     const access = evaluateInboundAccess(this.#accessPolicy, {
-      conversationType,
-      senderIds: senderOpenId(event),
-      text: commandText,
-      hasImages,
-      hasFiles,
-      isCommand: isSharedLocalCommand(commandText, {
-        hasImages,
-        hasFiles,
-      }) || isFeishuLocalCommand(commandText, { hasImages, hasFiles })
-        || (!hasImages && !hasFiles && NUMBER_REPLY.test(commandText) && this.#menus.has(key))
-        // Opening the menu on a bare mention is the `/m` command by another
-        // route, so it must clear the same command gate. Treating it as plain
-        // chat let a sender without `canExecuteCommands` receive a menu that
-        // carries workspace paths and other session titles.
-        || isBareMentionMenuRequest(event, commandText, {
-          hasImages,
-          hasFiles,
-          hasReply: hasReplyReference(commandMessage),
-        }),
+      conversationType, senderIds: senderOpenId(event), text: commandText, hasImages, hasFiles,
+      isCommand: binding || localCommand,
     });
     if (!access.allowed) {
       this.#acceptedMessageIds.set(messageId, null);
@@ -1318,6 +1324,10 @@ export class FeishuHarnessBridge {
       conversationType,
     ));
     const processingReaction = this.#beginReaction(messageId);
+    const routePrivate = (fallback) => this.#routeSteward({
+      senderId, chatId, messageId, binding, text: commandText, inbound: commandMessage, processingReaction, fallback,
+    });
+    if (binding) return routePrivate();
     const batchText = event.message.message_type === 'text'
       ? nonEmptyString(extractText(event)) ?? ''
       : '';
@@ -1538,7 +1548,7 @@ export class FeishuHarnessBridge {
       this.#interactionTasks.add(current);
       return current;
     }
-    return this.#busyMessages.dispatch({
+    const fallback = () => this.#busyMessages.dispatch({
       key, messageId, text: commandText,
       eligible: () => (event.message.message_type === 'text' || hasImages || hasFiles)
         && !hasReplyReference(commandMessage) && !isFeishuLocalCommand(commandText)
@@ -1563,6 +1573,68 @@ export class FeishuHarnessBridge {
       onSteered: () => this.#finishReaction(messageId, processingReaction, 'DONE'),
       onError: (error) => this.#handleMessageFailure(event, messageId, processingReaction, error),
     });
+    if (!direct || !this.#steward || localCommand || pending || this.#approvals.hasPending(key)
+      || !['text', 'post', 'image', 'file'].includes(event.message.message_type)
+      || !this.#canUseSteward(senderId)) return fallback();
+    return routePrivate(fallback);
+  }
+
+  #canUseSteward(senderId) {
+    return !this.#signal?.aborted && evaluateInboundAccess(this.#accessPolicy, {
+      conversationType: 'direct', senderIds: senderId, isCommand: true,
+    }).allowed;
+  }
+
+  #routeSteward({ senderId, chatId, messageId, binding, text, inbound, processingReaction, fallback }) {
+    const clearAccepted = () => this.#acceptedMessageIds.delete(messageId);
+    const handle = async () => {
+      const result = await routeToSteward({
+        steward: this.#steward, binding, message: {
+          senderId, chatId, messageId, text,
+          attachments: normalizeStewardAttachments(inbound.images, inbound.files),
+          replyTo: normalizeStewardReplyTo(inbound.replyTo),
+        },
+      });
+      if (result.mode === 'passthrough' && fallback && !this.#signal?.aborted) return fallback();
+      try {
+        await this.#state.markSeen(messageId);
+        this.#status.messagesReceived += 1;
+        this.#status.lastMessageAt = new Date().toISOString();
+        const outcome = await deliverStewardReply(result, {
+          send: async reply => {
+            const ids = [];
+            for (const part of splitStewardText(reply)) {
+              const id = await waitForFeishuOperation(() => {
+                if (!this.#canUseSteward(senderId) || (result.isAuthorized && !result.isAuthorized())) {
+                  throw new Error('Feishu steward access revoked');
+                }
+                // A timed-out reply may have reached the chat. Do not fall back to another create.
+                return this.#send(chatId, part);
+              }, { signal: this.#signal, timeoutMs: this.#requestTimeoutMs, stage: 'steward reply' });
+              if (!id) throw new Error('Missing Feishu delivery confirmation');
+              ids.push(id);
+            }
+            return ids;
+          },
+          markSeen: () => {}, clearAccepted,
+        });
+        if (outcome.delivered) {
+          this.#status.messagesReplied += 1;
+          this.#status.lastReplyAt = new Date().toISOString();
+        }
+        this.#finishReaction(messageId, processingReaction, 'DONE');
+      } catch {
+        if (!this.#signal?.aborted) {
+          this.#logger.warn?.('[dsh-feishu] steward reply unavailable');
+          this.#finishReaction(messageId, processingReaction, 'ERROR');
+        }
+      } finally {
+        clearAccepted();
+      }
+    };
+    const task = handle().finally(() => this.#commandTasks.delete(task));
+    this.#commandTasks.add(task);
+    return task;
   }
 
   #finishBatchResult(event, messageId, processingReaction, result) {

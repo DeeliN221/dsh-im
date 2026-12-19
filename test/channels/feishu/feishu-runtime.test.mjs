@@ -601,6 +601,29 @@ async function startRuntimeForProbe(options = {}) {
   return runtime;
 }
 
+test('a late Feishu steward receipt after timeout cannot resume the next part', { timeout: 5_000 }, async t => {
+  const runtime = await startRuntimeForProbe({ requestTimeoutMs: 15_000 });
+  t.after(() => runtime.stop());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entered = deferred(), pending = deferred();
+  let calls = 0;
+  FakeClient.instances[0].im.v1.message.create = () => {
+    calls++;
+    entered.resolve();
+    return pending.promise;
+  };
+  const sending = runtime.sendProactiveText({ kind: 'user', route: { openId: 'ou_owner' } }, '中'.repeat(9000), {
+    checkDelivery() {},
+  });
+  const failure = assert.rejects(sending, { code: 'provider-timeout' });
+  await entered.promise;
+  t.mock.timers.tick(15_000);
+  await failure;
+  pending.resolve({ code: 0, data: { message_id: 'om_late' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+});
+
 for (const phase of ['user echo', 'final fallback']) {
   test(`a hanging proactive ${phase} times out so the next turn continues`, { timeout: 5_000 }, async t => {
     const runtime = await startRuntimeForProbe({ requestTimeoutMs: 15_000 });

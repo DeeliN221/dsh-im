@@ -1,3 +1,6 @@
+import { isWecomIndividual } from '../shared/wecom-recipient.mjs';
+import { routeWecomSteward } from '../shared/wecom-steward.mjs';
+import { isStewardBindingCommand } from '../shared/steward-inbound.mjs';
 import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
 import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
@@ -208,6 +211,7 @@ export class WecomAppBridge {
   #status;
   #contextEnhancement;
   #accessPolicy;
+  #steward;
   #logger;
   #replyTimeoutMs;
   #signal;
@@ -232,6 +236,7 @@ export class WecomAppBridge {
     status,
     contextEnhancement,
     accessPolicy,
+    steward,
     logger = console,
     replyTimeoutMs = 600_000,
     signal,
@@ -246,6 +251,7 @@ export class WecomAppBridge {
     this.#status = status;
     this.#contextEnhancement = contextEnhancement;
     this.#accessPolicy = accessPolicy;
+    this.#steward = steward;
     this.#logger = logger;
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#signal = signal;
@@ -284,7 +290,13 @@ export class WecomAppBridge {
       || this.#state.hasSeen(messageId) || this.#acceptedMessageIds.has(messageId)) {
       return Promise.resolve();
     }
+    if (!isWecomIndividual(sender) || (message.chatid != null && message.chatid !== sender)
+      || (message.chattype != null && message.chattype !== 'single')) {
+      sink?.finish();
+      return this.#state.markSeen(messageId);
+    }
     const commandText = nonEmptyString(messageText(message)) ?? '';
+    const binding = isStewardBindingCommand(commandText);
     const hasImages = hasImageItems(message);
     const access = evaluateInboundAccess(this.#accessPolicy, {
       conversationType: 'direct',
@@ -292,8 +304,10 @@ export class WecomAppBridge {
       text: commandText,
       hasImages,
       hasFiles: false,
+      ...(binding ? { isCommand: true } : {}),
     });
     if (!access.allowed) {
+      sink?.finish();
       this.#acceptedMessageIds.set(messageId, null);
       return this.#finishAccessDecision(messageId, sender, access);
     }
@@ -304,6 +318,14 @@ export class WecomAppBridge {
     rememberConnectionTestTarget(this.#state, { toUserId: sender });
     const key = conversationKey(sender);
     const pending = this.#pendingInteractions.get(key);
+    const route = (fallback) => routeWecomSteward({
+      steward: this.#steward, binding, senderId: sender, messageId, text: commandText, sink,
+      inbound: wecomAppInboundMessage(message, this.#api), quote: message.quote,
+      send: (reply, isAuthorized) => this.#send(sender, reply, isAuthorized), state: this.#state, status: this.#status,
+      signal: this.#signal, policy: this.#accessPolicy, accepted: this.#acceptedMessageIds,
+      tasks: this.#commandTasks, fallback,
+    });
+    if (binding) return route();
     const batchCommand = isBatchInputCommand(commandText);
     const batchStatus = this.#batchInputs.status(key);
     if (batchCommand || batchStatus.phase === 'collecting') {
@@ -400,7 +422,7 @@ export class WecomAppBridge {
       pending.queue = current;
       return current;
     }
-    return this.#busyMessages.dispatch({
+    const fallback = () => this.#busyMessages.dispatch({
       key, messageId, text: commandText,
       eligible: () => (message.msgtype === 'text' || hasImages
           || hasInboundFiles(wecomAppInboundMessage(message, this.#api)))
@@ -420,6 +442,7 @@ export class WecomAppBridge {
       send: (reply) => this.#send(sender, reply),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),
     });
+    return this.#steward ? route(fallback) : fallback();
   }
 
   #enqueueMessage(message, messageId, key, {
@@ -805,16 +828,23 @@ export class WecomAppBridge {
     }
   }
 
-  async #send(sender, text) {
+  async #send(sender, text, isAuthorized) {
     const target = nonEmptyString(sender);
     const value = typeof text === 'string' ? text : '';
     if (!target || !value) return [];
     const providerMessageIds = [];
     const chunks = splitUtf8ByBytes(value, this.#maxChunkBytes);
+    const checkDelivery = isAuthorized ? () => {
+      if (!isAuthorized()) throw new DOMException('Steward reply canceled', 'AbortError');
+    } : undefined;
     for (const chunk of chunks) {
       if (!chunk) continue;
-      const result = await this.#api.sendText({ userId: target, content: chunk, signal: this.#signal });
-      providerMessageIds.push(...providerMessageIdsFor(result));
+      this.#signal?.throwIfAborted();
+      checkDelivery?.();
+      const result = await this.#api.sendText({ userId: target, content: chunk, signal: this.#signal,
+        ...(checkDelivery ? { checkDelivery } : {}),
+      });
+      providerMessageIds.push(...providerMessageIdsFor(result?.msgid ? { messageId: result.msgid } : result));
     }
     return providerMessageIds;
   }

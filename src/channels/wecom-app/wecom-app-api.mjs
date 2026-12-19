@@ -110,11 +110,18 @@ export function parseWecomAppPlainMessage(raw) {
       event: (xml.Event ?? xml.event ?? '').toLowerCase() || undefined,
       eventKey: xml.EventKey,
       stream: xml.StreamId ? { id: xml.StreamId } : undefined,
-      chatid: xml.ChatId,
+      chatid: xml.ChatId ?? xml.ChatID ?? xml.chatid,
+      chattype: xml.ChatType ?? xml.chattype,
     };
   } else {
     try {
-      data = JSON.parse(source);
+      // Provider ids may exceed Number.MAX_SAFE_INTEGER. Keep the original decimal token.
+      data = JSON.parse(source, (key, value, context) => {
+        if ((key === 'msgid' || key === 'MsgId') && typeof value === 'number') {
+          return /^\d+$/u.test(context?.source) ? context.source : undefined;
+        }
+        return value;
+      });
     } catch {
       return null;
     }
@@ -123,17 +130,19 @@ export function parseWecomAppPlainMessage(raw) {
       msgid: data.msgid ?? data.MsgId,
       msgtype: String(data.msgtype ?? data.MsgType ?? '').toLowerCase(),
       createTime: data.createTime ?? data.CreateTime,
-      agentId: data.agentid ?? data.AgentID,
+      agentId: data.agentid ?? data.AgentID ?? data.agentId,
       from: isRecord(data.from) ? data.from : data.FromUserName ? { userid: data.FromUserName } : undefined,
       to: data.to ?? undefined,
-      text: isRecord(data.text) ? data.text : undefined,
+      text: isRecord(data.text) ? data.text : typeof data.Content === 'string' ? { content: data.Content } : undefined,
       image: isRecord(data.image) ? data.image : undefined,
       mediaId: data.mediaid ?? undefined,
       recognition: typeof data.recognition === 'string' ? data.recognition : undefined,
       event: String(data.event ?? data.eventtype ?? '').toLowerCase() || undefined,
       eventKey: data.eventkey ?? undefined,
       stream: isRecord(data.stream) ? data.stream : undefined,
-      chatid: typeof data.chatid === 'string' ? data.chatid : undefined,
+      chatid: data.chatid ?? data.ChatId ?? data.ChatID ?? data.chatId,
+      chattype: data.chattype ?? data.ChatType ?? data.chatType,
+      quote: isRecord(data.quote) ? data.quote : undefined,
       voice: isRecord(data.voice) ? data.voice : undefined,
     };
   }
@@ -301,20 +310,38 @@ export class WecomAppApi {
     return new WecomAppError('api-failed', message, { providerCode: code });
   }
 
-  async #send({ payload, signal }) {
-    const token = await this.#tokens.getToken(signal);
+  async #send({ payload, signal, checkDelivery, notStarted }) {
+    let token;
+    try {
+      token = await this.#tokens.getToken(signal);
+    } catch (error) {
+      if (!notStarted) throw error;
+      throw notStarted(signal?.aborted ? 'aborted' : 'bot-not-connected');
+    }
+    try {
+      signal?.throwIfAborted();
+      checkDelivery?.();
+    } catch (error) {
+      if (!notStarted) throw error;
+      throw notStarted(signal?.aborted ? 'aborted' : error.code);
+    }
     const url = new URL(`${this.#base}/cgi-bin/message/send`);
     url.searchParams.set('access_token', token);
-    const { payload: result } = await this.#fetchJson(url, {
+    const { status, payload: result } = await this.#fetchJson(url, {
       method: 'POST',
       body: JSON.stringify({ ...payload, agentid: Number(this.agentId) }),
       headers: { 'content-type': 'application/json' },
       signal,
     });
-    const errcode = Number(result.errcode ?? 0);
+    if (status < 200 || status >= 300 || !(Number.isSafeInteger(result?.errcode)
+      || (typeof result?.errcode === 'string' && /^-?\d+$/u.test(result.errcode)))) {
+      throw new WecomAppError('bad-response', `企业微信未确认消息是否送达（HTTP ${status}）`);
+    }
+    const errcode = Number(result.errcode);
     if (errcode !== 0) throw this.#apiError(errcode, result.errmsg);
-    if (Array.isArray(result?.invaliduser) && result.invaliduser.length > 0) {
-      throw new WecomAppError('invalid-user', `消息没有送达：${result.invaliduser.join(', ')}`, {
+    const rejected = [result.invaliduser, result.unlicenseduser].flat().some(id => cleanString(id));
+    if (rejected) {
+      throw new WecomAppError('invalid-user', '消息没有送达，请核对接收人的应用权限', {
         providerCode: '81013',
         hint: '请确认接收人仍在应用可见范围内',
       });
@@ -322,13 +349,13 @@ export class WecomAppApi {
     return result;
   }
 
-  async sendText({ userId, content, signal } = {}) {
+  async sendText({ userId, content, signal, checkDelivery, notStarted } = {}) {
     const target = cleanString(userId);
     const text = typeof content === 'string' ? content : '';
     if (!target || !text) throw new WecomAppError('bad-request', 'sendText requires userId and content');
     return this.#send({
       payload: { touser: target, msgtype: 'text', text: { content: text } },
-      signal,
+      signal, checkDelivery, notStarted,
     });
   }
 

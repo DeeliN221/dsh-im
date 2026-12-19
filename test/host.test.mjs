@@ -145,11 +145,13 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
     'credentials',
     'typertGateway',
   ]);
+  const { steward } = calls[0][2];
+  assert.equal(typeof steward?.register, 'function');
   assert.deepEqual(calls, [
-    ['feishu', ctx, { groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService }],
-    ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, rpcAuthority: 'trusted-host', deliveryService }],
+    ['feishu', ctx, { groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService, steward }],
+    ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, rpcAuthority: 'trusted-host', deliveryService, steward }],
     ['dingtalk', ctx, { groupByAgentPreset: true, ...config.dingtalk, rpcAuthority: 'trusted-host', deliveryService }],
-    ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, rpcAuthority: 'trusted-host', deliveryService }],
+    ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, rpcAuthority: 'trusted-host', deliveryService, steward }],
     ['qq', ctx, { groupByAgentPreset: true, ...config.qq, rpcAuthority: 'trusted-host', deliveryService }],
     ['slack', ctx, { groupByAgentPreset: true, ...config.slack, rpcAuthority: 'trusted-host', deliveryService }],
     ['telegram', ctx, { groupByAgentPreset: true, ...config.telegram, rpcAuthority: 'trusted-host', deliveryService }],
@@ -313,7 +315,7 @@ test('Host waits for modern Harness Controllers', async () => {
       },
     };
     await plugin.apply(ctx, {});
-    assert.deepEqual(injections[0], expected);
+    assert.deepEqual(injections.slice(0, 2), [['dshImSteward'], expected]);
     assert.deepEqual(calls, CHANNELS.map(([channel]) => channel));
   }
 });

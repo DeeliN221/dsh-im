@@ -64,6 +64,15 @@ import {
 } from '../shared/inbound-file.mjs';
 import { rememberConnectionTestTarget } from '../shared/connection-test.mjs';
 import {
+  deliverStewardReply,
+  isStewardBindingCommand,
+  normalizeStewardAttachments,
+  normalizeStewardReplyTo,
+  routeToSteward,
+  STEWARD_UNAVAILABLE_REPLY,
+} from '../shared/steward-inbound.mjs';
+import { isSharedLocalCommand } from '../shared/command-permission.mjs';
+import {
   materializeOutboundArtifact,
   releaseOutboundArtifact,
 } from '../shared/semantic/artifact.mjs';
@@ -333,6 +342,7 @@ export class WeixinHarnessBridge {
   #deferred;
   #contextEnhancement;
   #accessPolicy;
+  #steward;
   #status;
   #logger;
   #replyTimeoutMs;
@@ -352,6 +362,7 @@ export class WeixinHarnessBridge {
   #acceptedMessageIds = new Map();
   #approvalTasks = new Set();
   #commandTasks = new Set();
+  #stewardTasks = new Set();
   #approvals;
   #batchInputs = new BatchInputManager();
   #typingTicket = null;
@@ -372,6 +383,7 @@ export class WeixinHarnessBridge {
     state,
     contextEnhancement,
     accessPolicy,
+    steward,
     status = createWeixinBridgeStatus(),
     logger = console,
     replyTimeoutMs = 600_000,
@@ -397,6 +409,7 @@ export class WeixinHarnessBridge {
     this.#state = state;
     this.#contextEnhancement = contextEnhancement;
     this.#accessPolicy = accessPolicy;
+    this.#steward = steward;
     this.#status = status;
     this.#logger = logger;
     this.#replyTimeoutMs = replyTimeoutMs;
@@ -423,14 +436,114 @@ export class WeixinHarnessBridge {
     return structuredClone(this.#status);
   }
 
-  accept(message) {
+  #routeStewardMessage(message, messageId, sender, commandText, options) {
+    const task = this.#handleStewardMessage(message, messageId, sender, commandText, options)
+      .catch(() => {
+        this.#acceptedMessageIds.delete(messageId);
+        this.#logger.warn?.('[dsh-weixin] failed to handle a steward message');
+        return true;
+      })
+      .finally(() => this.#stewardTasks.delete(task));
+    this.#stewardTasks.add(task);
+    return task;
+  }
+
+  async #handleStewardMessage(message, messageId, sender, commandText, { binding, contextToken, runId, authorized }) {
+    const inbound = weixinInboundMessage(message, this.#api, this.#state);
+    const images = Array.isArray(inbound.images) ? inbound.images : [];
+    const files = Array.isArray(inbound.files) ? inbound.files : [];
+    const command = isSharedLocalCommand(commandText, {
+      hasImages: images.length > 0,
+      hasFiles: files.length > 0,
+    });
+    const replyTo = normalizeStewardReplyTo(inbound.replyTo);
+    const routed = await routeToSteward({
+      steward: this.#steward,
+      command,
+      binding,
+      fallbackReply: t(STEWARD_UNAVAILABLE_REPLY),
+      message: {
+        senderId: sender,
+        chatId: sender,
+        messageId,
+        text: inbound.content,
+        attachments: normalizeStewardAttachments(images, files),
+        ...(replyTo ? { replyTo } : {}),
+      },
+    });
+    if (routed.mode !== 'consumed' && !binding) return false;
+    const clearAccepted = () => this.#acceptedMessageIds.delete(messageId);
+    try {
+      // A provider timeout leaves delivery uncertain; mark before sending so redelivery
+      // never produces a second reply.
+      if (!this.#state.hasSeen(messageId)) {
+        await this.#state.markSeen(messageId);
+        this.#status.messagesReceived += 1;
+        this.#status.lastMessageAt = new Date().toISOString();
+      }
+      if (!authorized()) return true;
+      // A consumed message grants a fresh reply allowance without resuming ordinary chat.
+      this.#sendBudget.reset(sender);
+      const outcome = await deliverStewardReply(routed, {
+        send: (reply) => this.#send(sender, reply, contextToken, runId, {
+          isAuthorized: () => authorized() && (!routed.isAuthorized || routed.isAuthorized() === true),
+        }),
+        markSeen: () => {},
+        clearAccepted,
+      });
+      if (outcome.delivered) {
+        this.#status.messagesReplied += 1;
+        this.#status.lastReplyAt = new Date().toISOString();
+      }
+    } finally {
+      clearAccepted();
+    }
+    return true;
+  }
+
+  async accept(message) {
     if (this.#signal?.aborted) return Promise.resolve();
     if (message?.message_type === 2) return Promise.resolve();
     const messageId = weixinMessageId(message);
     const sender = nonEmptyString(message?.from_user_id);
     if (!messageId || !sender || this.#state.hasSeen(messageId)
       || this.#acceptedMessageIds.has(messageId)) return Promise.resolve();
+    if (message.group_id || message.room_id || message.chat_type === 'group' || /@chatroom$/iu.test(sender)) {
+      return this.#state.markSeen(messageId);
+    }
     const commandText = nonEmptyString(extractWeixinText(message)) ?? '';
+    const binding = isStewardBindingCommand(commandText);
+    const authorized = () => {
+      if (this.#signal?.aborted) return false;
+      if (!this.#accessPolicy) return sender === this.#ownerUserId;
+      return evaluateInboundAccess(this.#accessPolicy, {
+        conversationType: 'direct',
+        senderIds: sender,
+        isCommand: true,
+      }).allowed;
+    };
+    if (binding) {
+      // Claim the message before any await so a concurrent redelivery cannot
+      // enter the steward or the ordinary path twice. Authorization is checked
+      // synchronously after the claim and before the steward receives anything.
+      this.#acceptedMessageIds.set(messageId, null);
+      if (!authorized()) {
+        const denied = this.#accessPolicy
+          ? evaluateInboundAccess(this.#accessPolicy, {
+              conversationType: 'direct',
+              senderIds: sender,
+              isCommand: true,
+            })
+          : { allowed: false, reason: 'sender-not-allowed' };
+        return this.#finishAccessDecision(messageId, sender, message, denied);
+      }
+      return this.#routeStewardMessage(message, messageId, sender, commandText, {
+        binding: true,
+        contextToken: nonEmptyString(message?.context_token),
+        runId: nonEmptyString(message?.run_id),
+        authorized,
+      });
+    }
     const access = this.#accessPolicy
       ? evaluateInboundAccess(this.#accessPolicy, {
           conversationType: 'direct',
@@ -590,6 +703,22 @@ export class WeixinHarnessBridge {
         });
       pending.queue = current;
       return current;
+    }
+    if (this.#steward && !this.#mergedMessages.has(message) && authorized() && !isSharedLocalCommand(commandText, {
+      hasImages: hasWeixinImageItems(message),
+      hasFiles: hasWeixinFileItems(message),
+    })) {
+      const consumed = await this.#routeStewardMessage(message, messageId, sender, commandText, {
+        binding: false,
+        contextToken,
+        runId,
+        authorized,
+      });
+      if (consumed) return;
+      if (this.#signal?.aborted) {
+        this.#acceptedMessageIds.delete(messageId);
+        return;
+      }
     }
     // One send action that the platform delivers as several messages (a
     // picture, then the words typed with it) is merged back into a single
@@ -851,6 +980,7 @@ export class WeixinHarnessBridge {
   }
 
   async waitForIdle() {
+    if (this.#stewardTasks.size) await Promise.allSettled(this.#stewardTasks);
     await this.#flushAllInboundBatches();
     await this.#busyMessages.whenIdle();
     await Promise.allSettled([
@@ -1526,12 +1656,14 @@ export class WeixinHarnessBridge {
     stopTyping = true,
     countBudget = true,
     diagnostic,
+    isAuthorized,
   } = {}) {
     if (stopTyping) await this.#stopTyping();
     contextToken ??= this.#state.contextTokenFor?.(toUserId);
     const providerMessageIds = [];
     const chunks = splitWeixinText(text, this.#maxMessageChars);
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+      if (isAuthorized && !isAuthorized()) throw new Error('Steward reply is no longer authorized');
       const chunk = chunks[chunkIndex];
       if (countBudget && !this.#sendBudget.consume(toUserId)) {
         throw new WeixinQuotaExceededError();
@@ -1546,6 +1678,7 @@ export class WeixinHarnessBridge {
           contextToken,
           runId,
           signal: this.#signal,
+          ...(isAuthorized ? { retryNetworkError: false } : {}),
         });
         const chunkMessageIds = providerMessageIdsFor(result);
         providerMessageIds.push(...chunkMessageIds);

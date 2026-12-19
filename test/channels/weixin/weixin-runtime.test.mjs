@@ -774,3 +774,56 @@ test('runtime retries a transient notifyStart failure before reporting the accou
   assert.equal(startCalls, 2);
   await runtime.stop();
 });
+
+test('stopping during Weixin startup cannot register a delayed steward listener', async () => {
+  const started = deferred();
+  const release = deferred();
+  let registrations = 0;
+  const runtime = new WeixinRuntime({
+    api: {
+      notifyStart: async ({signal}) => { started.resolve(signal); await release.promise; },
+      notifyStop: async () => {}, sendText: async () => {},
+      getUpdates: () => assert.fail('stopped bot started polling'),
+    },
+    createSteward() { registrations++; },
+    config: {botId: 'bot', baseUrl: 'https://ilinkai.weixin.qq.com/', ownerUserId: 'owner'},
+    token: 'login', harness: {ensureRunning: async () => true}, state: {getUpdatesBuf: () => ''},
+  });
+  const opening = runtime.start();
+  const signal = await started.promise;
+  const closing = runtime.stop();
+  release.resolve();
+  await Promise.all([opening, closing]);
+  assert.equal(signal.aborted, true);
+  assert.equal(runtime.status.ready, false);
+  assert.equal(registrations, 0);
+});
+
+test('Weixin rechecks every notice chunk and closing also cancels a send with an external signal', async t => {
+  const sends = [];
+  const entered = deferred();
+  const runtime = await proactiveRuntime(async request => {
+    sends.push(request);
+    if (request.text === 'pending') {
+      entered.resolve(request.signal);
+      return abortable(new Promise(() => {}), request.signal);
+    }
+    return {providerMessageIds: ['receipt']};
+  });
+  t.after(() => runtime.stop());
+  const target = {kind: 'user', route: {toUserId: 'owner'}};
+  await assert.rejects(runtime.sendProactiveText(target, '通知'.repeat(3000), {
+    checkDelivery() { if (sends.length) throw new Error('revoked'); },
+  }), /revoked/);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].retryNetworkError, false);
+  const external = new AbortController();
+  const pending = assert.rejects(runtime.sendProactiveText(target, 'pending', {
+    signal: external.signal, checkDelivery() {},
+  }), {name: 'AbortError'});
+  const signal = await entered.promise;
+  const closing = runtime.stop();
+  assert.equal(signal.aborted, true);
+  assert.equal(external.signal.aborted, false);
+  await Promise.all([pending, closing]);
+});

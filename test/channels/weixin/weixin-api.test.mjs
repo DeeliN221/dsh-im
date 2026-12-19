@@ -284,6 +284,21 @@ test('sendText retries a connection-level failure with the same client id', asyn
   assert.deepEqual(result.providerMessageIds, [bodies[0].msg.client_id]);
 });
 
+test('a steward send never retries a lost response even when ordinary chat retries', async () => {
+  let attempts = 0;
+  const api = createWeixinApi({
+    fetchImpl: async () => {
+      attempts += 1;
+      throw new TypeError('fetch failed');
+    },
+  });
+  await assert.rejects(api.sendText({
+    baseUrl: 'https://ilinkai.weixin.qq.com', token: 'test', toUserId: 'wx-user',
+    text: '通知', retryNetworkError: false,
+  }), {code: 'network-error'});
+  assert.equal(attempts, 1);
+});
+
 test('sendText gives up after three attempts when the connection keeps failing', async () => {
   let attempts = 0;
   const api = createWeixinApi({
@@ -1073,6 +1088,20 @@ test('sendFile rejects a provider upload URL outside the canonical Weixin CDN', 
     (error) => error instanceof WeixinApiError && error.code === 'untrusted-upload-url',
   );
   assert.equal(calls, 1);
+});
+
+test('iLink preserves adjacent 64-bit message ids across an update, a quote and a send receipt', async () => {
+  const first = '7123456789012345678';
+  const second = '7123456789012345679';
+  const api = createWeixinApi({ fetchImpl: async url => new Response(url.pathname.endsWith('/getupdates')
+    ? `{"msgs":[{"message_id":${first}},{"message_id":${second},"item_list":[{"ref_msg":{"message_item":{"msg_id":${first}}}}]}]}`
+    : `{"ret":0,"message_id":${first}}`) });
+  const auth = { baseUrl: 'https://ilinkai.weixin.qq.com/', token: 'test-login' };
+  const { msgs } = await api.getUpdates(auth);
+  assert.deepEqual(msgs.map(m => m.message_id), [first, second]);
+  assert.equal(extractWeixinReplyReference(msgs[1]).messageId, first);
+  const sent = await api.sendText({ ...auth, toUserId: 'owner', text: '收到', retryNetworkError: false });
+  assert.equal(sent.message_id, first);
 });
 
 test('getUpdates converts its own long-poll timeout into an empty successful poll', async () => {

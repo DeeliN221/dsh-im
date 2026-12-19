@@ -317,6 +317,12 @@ Logo 只影响列表和搜索结果的显示。复制、读屏和重命名使用
 
 [查看访问模式说明](docs/访问模式.md)
 
+### 私聊管家
+
+任务中心启用私聊管家后，站点所有者可在网页「派发」中选择微信、飞书、企业微信机器人或企业微信应用，生成一次性指令。将 `绑定管家 <绑定码>` 发到对应私聊，在网页核对发送者和匹配码，再确认绑定。群聊不能绑定。请勿转发绑定码。
+
+管家在本机接收私聊标识、消息、引用和附件读取接口。任务中心会向站点所有者显示待确认和已绑定的账号标识。已绑定的私聊可按站点权限交办任务、追加要求和查询进度。启用通知后，结果只发到发起任务的私聊。若送达情况不明，可发送 `查询 #任务编号`。更换机器人账号后需要重新绑定。
+
 ## 检查与安装更新
 
 [查看检查与安装更新说明](docs/检查与安装更新.md)
@@ -400,7 +406,7 @@ Web 与机器人可同时处理同一审批，先提交的「批准一次」或�
 - 设置页跟随 DeepSeek Harness 的语言选择，在中文和 English 之间即时切换；机器人发出的聊天消息、命令帮助和 Telegram 命令菜单同样跟随该界面语言并即时切换，中文始终为兜底，未收录的文案原样输出；
 - 左侧使用 Logo 切换微信、飞书、钉钉、企业微信、企业微信应用、QQ、Slack、Telegram、Discord、WhatsApp、iMessage、Matrix 和 AI Office，不使用启用/停用开关；
 - 各 IM 渠道保持独立的 RPC、凭据、连接监督和会话映射；Office Connector 另行维护设备凭据、Job 租约、审批等待与并发上限；
-- 浏览器只获得二维码、Manifest、脱敏状态，以及用户为当前 Telegram、WhatsApp 或 Slack 机器人主动保存的访问模式和白名单标识；手动输入的 Secret 或 Token 仅单向提交给本机 Host，任何 RPC 响应都不会返回 App Secret、`bot_token`、钉钉 `client_secret`、企业微信 Secret、QQ `app_secret`、Slack Bot/App Token、Telegram/Discord Bot Token、WhatsApp 关联设备密钥、Matrix 访问令牌与密码、AI Office Device Token，或从平台消息中观察到的其他原始用户标识。
+- IM 设置页只获得二维码、Manifest、脱敏状态，以及用户为当前 Telegram、WhatsApp 或 Slack 机器人主动保存的访问模式和白名单标识；手动输入的 Secret 或 Token 仅单向提交给本机 Host。IM 设置 RPC 响应不会返回 App Secret、`bot_token`、钉钉 `client_secret`、企业微信 Secret、QQ `app_secret`、Slack Bot/App Token、Telegram/Discord Bot Token、WhatsApp 关联设备密钥、Matrix 访问令牌与密码、AI Office Device Token，或从平台消息中观察到的其他原始用户标识。
 
 ## 本地开发
 

@@ -131,6 +131,8 @@ export class WeixinRuntime {
   #abortController = null;
   #monitor = null;
   #starting = null;
+  #createSteward;
+  #steward;
 
   constructor({
     api,
@@ -146,6 +148,7 @@ export class WeixinRuntime {
     maxMessageChars = DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
     inboundMergeWindowMs = 0,
     startRetryDelaysMs,
+    createSteward,
   }) {
     if (!api || !config || !token || !harness || !state) {
       throw new TypeError('WeixinRuntime requires API, account, token, Harness, and state');
@@ -163,6 +166,7 @@ export class WeixinRuntime {
     this.#maxMessageChars = maxMessageChars;
     this.#inboundMergeWindowMs = inboundMergeWindowMs;
     this.#startRetryDelaysMs = startRetryDelays(startRetryDelaysMs);
+    this.#createSteward = createSteward;
   }
 
   get status() {
@@ -180,7 +184,11 @@ export class WeixinRuntime {
   }
 
   async #start() {
-    await this.stop();
+    const closing = this.stop();
+    this.#abortController = new AbortController();
+    const signal = this.#abortController.signal;
+    await closing;
+    if (signal.aborted) return this.status;
     this.#status.startedAt = new Date().toISOString();
     this.#status.weixinConnectionState = 'connecting';
     this.#status.lastError = null;
@@ -191,12 +199,15 @@ export class WeixinRuntime {
       } catch (error) {
         throw harnessHealthError(error);
       }
+      if (signal.aborted) return this.status;
       this.#status.harnessReachable = true;
       await this.#state.bindContextTokens?.(this.#token);
-      await this.#notifyStart();
-      this.#abortController = new AbortController();
-      const signal = this.#abortController.signal;
+      if (signal.aborted) return this.status;
+      await this.#notifyStart(signal);
+      if (signal.aborted) return this.status;
+      this.#steward = this.#createSteward?.(this, this.#accessPolicy);
       this.#bridge = new WeixinHarnessBridge({
+        steward: this.#steward,
         api: this.#api,
         baseUrl: this.#config.baseUrl,
         token: this.#token,
@@ -227,19 +238,23 @@ export class WeixinRuntime {
       });
       return this.status;
     } catch (error) {
+      if (signal.aborted) return this.status;
       this.#abortController?.abort();
       this.#abortController = null;
       this.#bridge = null;
+      this.#steward?.dispose();
+      this.#steward = undefined;
       this.#status.ready = false;
       this.#status.weixinConnectionState = 'failed';
       throw error;
     }
   }
 
-  async #notifyStart() {
+  async #notifyStart(signal) {
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await this.#api.notifyStart({
+          signal,
           baseUrl: this.#config.baseUrl,
           token: this.#token,
         });
@@ -249,7 +264,7 @@ export class WeixinRuntime {
         this.#diagnostics.report(error, {
           ...this.#startContext, stage: 'connection.start', botId: this.#config.botId, automatic: true, warning: true,
         });
-        await delay(wait);
+        await delay(wait, signal);
       }
     }
   }
@@ -311,13 +326,16 @@ export class WeixinRuntime {
     const monitor = this.#monitor;
     const bridge = this.#bridge;
     const wasStarted = Boolean(this.#abortController || monitor || this.#status.ready);
+    this.#status.ready = false;
+    this.#steward?.dispose();
+    this.#steward = undefined;
+    this.#bridge = null;
     this.#abortController?.abort();
     this.#abortController = null;
     this.#monitor = null;
     await bridge?.close?.();
     await monitor?.catch(() => undefined);
     await bridge?.waitForIdle();
-    this.#bridge = null;
     if (wasStarted) {
       try {
         await this.#api.notifyStop({
@@ -331,7 +349,6 @@ export class WeixinRuntime {
         }).publicError);
       }
     }
-    this.#status.ready = false;
     this.#status.weixinConnectionState = 'idle';
     return { ...this.status, ...(warnings.length ? { warnings } : {}) };
   }
@@ -355,12 +372,14 @@ export class WeixinRuntime {
     return { sent: true };
   }
 
-  async #sendTrackedText({ toUserId, text, signal, fullText = text, chunkIndex = 0, chunkCount = 1 }) {
+  async #sendTrackedText({ toUserId, text, signal, checkDelivery, fullText = text, chunkIndex = 0, chunkCount = 1 }) {
     const sentAt = Date.now();
     const contextToken = this.#state.contextTokenFor?.(toUserId);
     let result;
+    checkDelivery?.();
     try {
       result = await this.#api.sendText({
+        ...(checkDelivery ? { retryNetworkError: false } : {}),
         baseUrl: this.#config.baseUrl,
         token: this.#token,
         toUserId,
@@ -407,31 +426,43 @@ export class WeixinRuntime {
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain' } = {}) {
+  async sendProactiveText(target, text, { notStarted, signal, checkDelivery, format = 'plain' } = {}) {
     const toUserId = typeof target?.route?.toUserId === 'string'
       ? target.route.toUserId.trim() : '';
     if (target?.kind !== 'user' || !toUserId) {
+      if (notStarted) throw notStarted('bad-request');
       const error = new TypeError('Invalid Weixin proactive delivery target');
       error.code = 'invalid-target';
       throw error;
     }
+    if (typeof text !== 'string' || !text.trim()) {
+      if (notStarted) throw notStarted('bad-request');
+      throw new TypeError('toUserId and text are required');
+    }
     if (!this.#status.ready || !this.#abortController) {
+      if (notStarted) throw notStarted('bot-not-connected');
       const error = new Error('Weixin runtime is not connected');
       error.code = 'bot-not-connected';
       throw error;
     }
-    const sendSignal = signal ?? this.#abortController.signal;
+    const active = this.#abortController.signal;
+    const sendSignal = signal ? AbortSignal.any([active, signal]) : active;
+    if (sendSignal.aborted && notStarted) throw notStarted('aborted');
     sendSignal.throwIfAborted();
     const chunks = format === 'markdown'
       ? chunkMarkdownText(text, this.#maxMessageChars)
       : splitWeixinText(text, this.#maxMessageChars);
+    const messageIds = [];
     for (const [chunkIndex, chunk] of chunks.entries()) {
       sendSignal.throwIfAborted();
-      await this.#sendTrackedText({
-        toUserId, text: chunk, signal: sendSignal,
+      const result = await this.#sendTrackedText({
+        toUserId, text: chunk, signal: sendSignal, checkDelivery,
         fullText: text, chunkIndex, chunkCount: chunks.length,
       });
+      for (const id of providerMessageIdsFor(result)) {
+        if (!messageIds.includes(id)) messageIds.push(id);
+      }
     }
-    return { sent: true };
+    return checkDelivery && messageIds.length ? { sent: true, messageIds } : { sent: true };
   }
 }

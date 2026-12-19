@@ -27,6 +27,7 @@ import { WORKSPACE_SESSION_STALE } from '../../../../src/channels/shared/workspa
 import { createDeliveryAdapter } from '../../delivery-adapter.mjs';
 import { createAnnouncedStateStore, createBindingAnnouncer } from '../shared/binding-events.mjs';
 import { createConnectionSupervisor } from './connection-supervisor.mjs';
+import { channelStewardFactory, stewardAccountFor } from '../shared/steward-production.mjs';
 import { createHarnessCommandExecutor } from '../../harness-command-executor.mjs';
 import { harnessConnection } from '../../harness-connection.mjs';
 import { createHarnessSessionExecutors } from '../../harness-session-coordinator.mjs';
@@ -185,6 +186,32 @@ export async function createProductionController(ctx, config = {}, internals = {
     logger,
     diagnostics,
     createRuntime: async ({ botId, config: accountConfig, token }) => {
+      const createSteward = config.steward ? (() => {
+        if (accountConfig.botId !== botId || ![botId, accountConfig.accountId, accountConfig.ownerUserId, accountConfig.baseUrl]
+          .every(value => typeof value === 'string' && value.trim())) return undefined;
+        let account;
+        try {
+          account = stewardAccountFor('weixin', accountConfig);
+        } catch {
+          return undefined;
+        }
+        return channelStewardFactory(config.steward, 'weixin', {
+          botId,
+          exists: () => {
+            try {
+              const current = configStore.get(botId);
+              return Boolean(current) && stewardAccountFor('weixin', current) === account;
+            } catch {
+              return false;
+            }
+          },
+          account: () => account,
+          cachedAccount: () => account,
+          send: (runtime, chatId, text, options) => runtime.sendProactiveText({
+            kind: 'user', route: { toUserId: chatId },
+          }, text, options),
+        });
+      })() : undefined;
       const state = await stateFor(botId);
       await workspaces.ensure(botId, {
         defaultAgentPreset: config.agentPreset,
@@ -199,6 +226,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         api,
         config: accountConfig,
         token,
+        createSteward,
         harness: workspaceScope.harness,
         state: workspaceScope.state,
         contextEnhancement: { botId, getSettings: () => workspaces.contextEnhancementFor(botId) },

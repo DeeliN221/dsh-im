@@ -1,3 +1,4 @@
+import { wecomStewardFactory } from '../shared/wecom-steward.mjs';
 import { getImageInputSettingsStore } from '../../../../src/channels/shared/image-input-settings-store.mjs';
 import { unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -178,6 +179,7 @@ export async function createProductionController(ctx, config = {}, internals = {
       });
       return new Runtime({
         config: botConfig,
+        createSteward: wecomStewardFactory(config.steward, 'wecomApp', configStore, botConfig),
         secrets,
         harness: workspaceScope.harness,
         state: workspaceScope.state,

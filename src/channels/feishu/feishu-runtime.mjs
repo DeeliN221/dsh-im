@@ -3,6 +3,7 @@ import { readExternalHistory } from './history-reader.mjs';
 import { isFeishuMessageId, parseFeishuTopicKey } from './topic-key.mjs';
 import { randomUUID } from 'node:crypto';
 import { FeishuHarnessBridge } from './bridge.mjs';
+import { splitStewardText } from './message-utils.mjs';
 import { cardActionProbeCard } from './feishu-cards.mjs';
 import { FEISHU_FILE_UPLOAD_TIMEOUT_MS, VerifiedFeishuChannel, waitForFeishuOperation } from './feishu-channel.mjs';
 import { normalizeFeishuGroupResponseMode } from './group-response-mode.mjs';
@@ -133,6 +134,7 @@ export class FeishuRuntime {
   #contextEnhancement;
   #groupHistory;
   #accessPolicy;
+  #createSteward;
   #replyTimeoutMs;
   #connectTimeoutMs;
   #wsPingTimeoutSec;
@@ -192,6 +194,7 @@ export class FeishuRuntime {
     contextEnhancement,
     groupHistory,
     accessPolicy,
+    createSteward,
     repair,
     replyTimeoutMs = 600000,
     connectTimeoutMs = 15000,
@@ -244,6 +247,7 @@ export class FeishuRuntime {
     this.#contextEnhancement = contextEnhancement;
     this.#groupHistory = groupHistory;
     this.#accessPolicy = accessPolicy;
+    this.#createSteward = createSteward;
     this.#repair = repair ?? null;
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#connectTimeoutMs = connectTimeoutMs;
@@ -389,7 +393,11 @@ export class FeishuRuntime {
         client,
         initialText: t('已连接 DeepSeek Harness，正在思考…'),
       });
-      const bridge = this.#consumerMode === 'external-consumer' ? null : new FeishuHarnessBridge({
+      const external = this.#consumerMode === 'external-consumer';
+      const steward = external ? undefined : this.#createSteward?.(this, this.#accessPolicy, signal);
+      if (steward) signal.addEventListener('abort', steward.dispose, { once: true });
+      const bridge = external ? null : new FeishuHarnessBridge({
+        steward,
         client,
         channel,
         harness: this.#harness,
@@ -864,8 +872,9 @@ export class FeishuRuntime {
     return { sent: true };
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false } = {}) {
+  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false, checkDelivery, notStarted } = {}) {
     if (!this.#status.ready || !this.#client) {
+      if (notStarted) throw notStarted('bot-not-connected');
       const error = new Error('飞书机器人尚未连接');
       error.code = 'bot-not-connected';
       throw error;
@@ -889,6 +898,7 @@ export class FeishuRuntime {
     }
     if (typeof receipt !== 'boolean' || (receipt && target.kind !== 'group'))
       throw Object.assign(new Error('capability-unavailable'), { code: 'capability-unavailable' });
+    if (signal?.aborted && notStarted) throw notStarted('aborted');
     signal?.throwIfAborted();
     // Use the same native Markdown element as chat, without opening a stream
     // or retrying as plain text after a possibly accepted delivery.
@@ -905,19 +915,37 @@ export class FeishuRuntime {
     if (target.kind === 'session-topic') {
       return this.#replyToSessionTopic(target.route, data, activeSignal);
     }
-    const response = await waitForFeishuOperation(() => this.#client.im.v1.message.create({
-      params: { receive_id_type: receiveIdType },
-      data: { receive_id: receiveId, ...data },
-    }), {
-      signal: activeSignal,
-      timeoutMs: this.#requestTimeoutMs,
-      stage: `proactive text send (${this.#requestTimeoutMs}ms)`,
-    });
-    if (response?.code && response.code !== 0) {
-      const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
-      error.code = 'target-rejected';
-      throw error;
+    const client = this.#client;
+    const send = async (payload) => {
+      const response = await waitForFeishuOperation(() => {
+        checkDelivery?.();
+        return client.im.v1.message.create({
+          params: { receive_id_type: receiveIdType },
+          data: { receive_id: receiveId, ...payload },
+        });
+      }, {
+        signal: activeSignal,
+        timeoutMs: this.#requestTimeoutMs,
+        stage: `proactive text send (${this.#requestTimeoutMs}ms)`,
+      });
+      if (response?.code && response.code !== 0) {
+        const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
+        error.code = 'target-rejected';
+        throw error;
+      }
+      return response;
+    };
+    if (checkDelivery) {
+      const messageIds = [];
+      for (const part of splitStewardText(text)) {
+        const response = await send({ msg_type: 'text', content: JSON.stringify({ text: part }) });
+        const id = nonEmptyString(response?.data?.message_id);
+        if (!id || response?.code !== 0) throw new Error('Missing Feishu delivery confirmation');
+        messageIds.push(id);
+      }
+      return { sent: true, messageIds };
     }
+    const response = await send(data);
     if (!receipt) return { sent: true };
     const messageId = response?.data?.message_id;
     const conversationId = response?.data?.chat_id;

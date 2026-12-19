@@ -1,3 +1,4 @@
+import { providerMessageIdsFor } from '../shared/semantic/delivery.mjs';
 import { atConnectionStage } from '../shared/connection-error.mjs';
 import {
   WecomAppApi,
@@ -42,6 +43,8 @@ export class WecomAppRuntime {
   #state;
   #contextEnhancement;
   #accessPolicy;
+  #createSteward;
+  #steward;
   #logger;
   #callbackServer;
   #replyTimeoutMs;
@@ -59,6 +62,7 @@ export class WecomAppRuntime {
     state,
     contextEnhancement,
     accessPolicy,
+    createSteward,
     logger = console,
     callbackServer,
     replyTimeoutMs = 600_000,
@@ -75,6 +79,7 @@ export class WecomAppRuntime {
     this.#state = state;
     this.#contextEnhancement = contextEnhancement;
     this.#accessPolicy = accessPolicy;
+    this.#createSteward = createSteward;
     this.#logger = logger;
     this.#callbackServer = callbackServer;
     this.#replyTimeoutMs = replyTimeoutMs;
@@ -105,7 +110,9 @@ export class WecomAppRuntime {
     this.#status.startedAt = new Date().toISOString();
     this.#status.lastError = null;
     this.#status.wecomAppConnectionState = 'connecting';
-    await atConnectionStage('harness.check', () => this.#harness.ensureRunning({ signal: this.#signal() }));
+    const signal = this.#signal();
+    await atConnectionStage('harness.check', () => this.#harness.ensureRunning({ signal }));
+    signal.throwIfAborted();
     this.#status.harnessReachable = true;
 
     this.#api = new WecomAppApi({
@@ -116,44 +123,69 @@ export class WecomAppRuntime {
       logger: this.#logger,
       signal: undefined,
     });
-    this.#bridge = new WecomAppBridge({
-      api: this.#api,
-      harness: this.#harness,
-      state: this.#state,
-      status: this.#status,
-      contextEnhancement: this.#contextEnhancement,
-      accessPolicy: this.#accessPolicy,
-      logger: this.#logger,
-      replyTimeoutMs: this.#replyTimeoutMs,
-      signal: this.#signal(),
-      streamRegistry: this.#callbackServer,
-    });
-    await this.#callbackServer.registerRoute({
-      botId: this.#config.botId,
-      callbackSecret: this.#config.callbackSecret,
-      cryptoFor: () => createUserCrypto({
-        token,
-        encodingAESKey,
-        corpId: this.#config.corpId,
-      }),
-      streamEnabled: () => this.#streamEnabled,
-      onInbound: async ({ kind, message, stream }) => {
-        if (kind === 'event') {
-          await this.#bridge.acceptEvent(message);
-          return;
-        }
-        const sink = stream
-          ? {
-              streamId: stream.streamId,
-              append: (chunk, options) => this.#callbackServer.appendStream(stream.streamId, chunk, options),
-              finish: (error) => this.#callbackServer.finishStream(stream.streamId, { error }),
-              refreshes: () => this.#callbackServer.getStream(stream.streamId)?.refreshes ?? 0,
-              finished: () => this.#callbackServer.getStream(stream.streamId)?.finished === true,
-            }
-          : null;
-        await this.#bridge.accept(message, { sink });
-      },
-    });
+    try {
+      this.#steward = this.#createSteward?.(this, this.#accessPolicy);
+      this.#bridge = new WecomAppBridge({
+        steward: this.#steward,
+        api: this.#api,
+        harness: this.#harness,
+        state: this.#state,
+        status: this.#status,
+        contextEnhancement: this.#contextEnhancement,
+        accessPolicy: this.#accessPolicy,
+        logger: this.#logger,
+        replyTimeoutMs: this.#replyTimeoutMs,
+        signal,
+        streamRegistry: this.#callbackServer,
+      });
+      const bridge = this.#bridge;
+      await this.#callbackServer.registerRoute({
+        botId: this.#config.botId,
+        callbackSecret: this.#config.callbackSecret,
+        cryptoFor: () => createUserCrypto({
+          token,
+          encodingAESKey,
+          corpId: this.#config.corpId,
+        }),
+        streamEnabled: () => this.#streamEnabled,
+        onInbound: async ({ kind, message, stream }) => {
+          if (signal.aborted || this.#bridge !== bridge) {
+            if (stream) this.#callbackServer.finishStream(stream.streamId);
+            return;
+          }
+          if (kind === 'event') {
+            await bridge.acceptEvent(message);
+            return;
+          }
+          if (message.agentId != null && String(message.agentId) !== String(this.#config.agentId)) {
+            if (stream) this.#callbackServer.finishStream(stream.streamId);
+            return;
+          }
+          const sink = stream
+            ? {
+                streamId: stream.streamId,
+                append: (chunk, options) => this.#callbackServer.appendStream(stream.streamId, chunk, options),
+                finish: (error) => this.#callbackServer.finishStream(stream.streamId, { error }),
+                refreshes: () => this.#callbackServer.getStream(stream.streamId)?.refreshes ?? 0,
+                finished: () => this.#callbackServer.getStream(stream.streamId)?.finished === true,
+              }
+            : null;
+          await bridge.accept(message, { sink });
+        },
+      });
+      signal.throwIfAborted();
+    } catch (error) {
+      if (this.#controller.signal === signal) {
+        this.#steward?.dispose();
+        this.#steward = undefined;
+        this.#controller.abort(error);
+        await this.#bridge?.close();
+        this.#bridge = null;
+        this.#api = null;
+        this.#status.wecomAppConnectionState = 'failed';
+      }
+      throw error;
+    }
     this.#started = true;
     const now = Date.now();
     this.#status.ready = true;
@@ -164,6 +196,9 @@ export class WecomAppRuntime {
   }
 
   async stop() {
+    this.#steward?.dispose();
+    this.#steward = undefined;
+    this.#status.ready = false;
     this.#controller.abort(new DOMException('WecomAppRuntime stopped', 'AbortError'));
     if (this.#bridge) {
       await this.#bridge.close().catch((error) => {
@@ -174,7 +209,6 @@ export class WecomAppRuntime {
     this.#api = null;
     this.#callbackServer.unregisterRoute(this.#config.botId);
     this.#started = false;
-    this.#status.ready = false;
     this.#status.wecomAppConnectionState = 'idle';
     return this.status;
   }
@@ -203,25 +237,41 @@ export class WecomAppRuntime {
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal } = {}) {
+  async sendProactiveText(target, text, { notStarted, signal, checkDelivery } = {}) {
     const chatId = typeof target?.route?.chatId === 'string' ? target.route.chatId.trim() : '';
     if ((target?.kind !== 'user') || !chatId) {
+      if (notStarted) throw notStarted('bad-request');
       const error = new TypeError('Invalid Enterprise WeChat app proactive delivery target');
       error.code = 'invalid-target';
       throw error;
     }
     if (!this.#started || !this.#api) {
+      if (notStarted) throw notStarted('bot-not-connected');
       const error = new WecomAppError('bot-not-connected', 'Enterprise WeChat app runtime is not connected');
       error.code = 'bot-not-connected';
       throw error;
     }
-    signal?.throwIfAborted();
+    const active = this.#controller.signal;
+    const sendSignal = signal ? AbortSignal.any([active, signal]) : active;
+    if (sendSignal.aborted && notStarted) throw notStarted('aborted');
+    sendSignal.throwIfAborted();
+    const api = this.#api;
+    const messageIds = [];
     const chunks = splitUtf8ByBytes(text);
+    let first = true;
     for (const chunk of chunks) {
       if (!chunk) continue;
-      await this.#api.sendText({ userId: chatId, content: chunk, signal });
+      sendSignal.throwIfAborted();
+      checkDelivery?.();
+      if (!this.#started || api !== this.#api) throw new Error('Enterprise WeChat account changed during delivery');
+      const result = await api.sendText({
+        userId: chatId, content: chunk, signal: sendSignal, checkDelivery, notStarted: first ? notStarted : undefined,
+      });
+      // The first part may have been delivered without a message ID.
+      first = false;
+      messageIds.push(...providerMessageIdsFor(result?.msgid ? { messageId: result.msgid } : result));
     }
-    return { sent: true };
+    return messageIds.length ? { sent: true, messageIds } : { sent: true };
   }
 
   #signal() {

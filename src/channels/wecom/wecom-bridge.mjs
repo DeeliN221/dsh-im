@@ -1,3 +1,6 @@
+import { isWecomIndividual } from '../shared/wecom-recipient.mjs';
+import { routeWecomSteward } from '../shared/wecom-steward.mjs';
+import { isStewardBindingCommand } from '../shared/steward-inbound.mjs';
 import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
 import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
 import { imageInputLimits } from '../shared/image-input-policy.mjs';
@@ -696,6 +699,7 @@ export class WecomHarnessBridge {
   #deferred;
   #contextEnhancement;
   #accessPolicy;
+  #steward;
   #status;
   #logger;
   #replyTimeoutMs;
@@ -726,6 +730,7 @@ export class WecomHarnessBridge {
     state,
     contextEnhancement,
     accessPolicy,
+    steward,
     status = createWecomBridgeStatus(),
     logger = console,
     replyTimeoutMs = 600_000,
@@ -748,6 +753,7 @@ export class WecomHarnessBridge {
     this.#state = state;
     this.#contextEnhancement = contextEnhancement;
     this.#accessPolicy = accessPolicy;
+    this.#steward = steward;
     this.#status = status;
     this.#logger = logger;
     this.#replyTimeoutMs = replyTimeoutMs;
@@ -1050,13 +1056,16 @@ export class WecomHarnessBridge {
     const commandMessage = this.#inboundMessage(frame);
     const commandText = nonEmptyString(commandMessage.content) ?? '';
     const conversationType = body.chattype === 'single' ? 'direct' : 'group';
+    const binding = isStewardBindingCommand(commandText);
+    const direct = conversationType === 'direct' && isWecomIndividual(senderId);
+    if (!direct && (conversationType === 'direct' || binding)) return this.#state.markSeen(messageId);
     const access = evaluateInboundAccess(this.#accessPolicy, {
       conversationType,
       senderIds: senderId,
       text: commandText,
       hasImages: hasInboundImages(commandMessage),
       hasFiles: hasInboundFiles(commandMessage),
-      ...(isPermissionCommand(commandText)
+      ...(binding || isPermissionCommand(commandText)
         || (parseWecomMenu(commandText) && !hasInboundImages(commandMessage) && !hasInboundFiles(commandMessage))
         ? { isCommand: true } : {}),
     });
@@ -1079,6 +1088,13 @@ export class WecomHarnessBridge {
     if (body.chattype === 'single') {
       rememberConnectionTestTarget(this.#state, { chatId });
     }
+    const route = (fallback) => routeWecomSteward({
+      steward: this.#steward, binding, senderId, messageId, text: commandText,
+      inbound: commandMessage, quote: body.quote, send: (reply, isAuthorized) => this.#sendActive(chatId, reply, isAuthorized),
+      state: this.#state, status: this.#status, signal: this.#signal, policy: this.#accessPolicy,
+      accepted: this.#acceptedMessageIds, tasks: this.#commandTasks, fallback,
+    });
+    if (binding) return route();
     const batchCommand = isBatchInputCommand(commandText);
     const batchStatus = this.#batchInputs.status(key);
     if (batchCommand && body.chattype === 'group') {
@@ -1219,7 +1235,7 @@ export class WecomHarnessBridge {
       pending.queue = current;
       return current;
     }
-    return this.#busyMessages.dispatch({
+    const fallback = () => this.#busyMessages.dispatch({
       key, messageId, text: commandText,
       eligible: () => (isNativeWecomText(frame)
           || hasInboundImages(commandMessage) || hasInboundFiles(commandMessage))
@@ -1242,6 +1258,7 @@ export class WecomHarnessBridge {
       enqueue: (options) => this.#enqueueMessage(frame, messageId, key, options),
       send: (reply) => this.#sendImmediate(frame, chatId, reply),
     });
+    return direct && this.#steward && !this.#cardFrames.has(frame) ? route(fallback) : fallback();
   }
 
   #enqueueMessage(frame, messageId, key, {
@@ -1407,10 +1424,11 @@ export class WecomHarnessBridge {
     }
   }
 
-  async #sendActive(chatId, text) {
+  async #sendActive(chatId, text, isAuthorized) {
     const providerMessageIds = [];
     for (const chunk of splitUtf8(text)) {
       this.#signal?.throwIfAborted();
+      if (isAuthorized && !isAuthorized()) throw new DOMException('Steward reply canceled', 'AbortError');
       let result;
       try {
         result = await this.#client.sendMessage(

@@ -277,4 +277,5 @@ export default {
   '已选择：{label}': 'Selected: {label}',
   '还有 {count} 条没发出：微信每条用户消息最多回复 10 条，回复「继续」接着发。':
     '{count} more message(s) could not be sent: Weixin allows about 10 replies per inbound message. Reply “继续” to send them.',
+  '管家暂不可用，请稍后再试。': 'The butler is temporarily unavailable. Please try again later.',
 };

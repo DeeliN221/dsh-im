@@ -476,6 +476,15 @@ async function requestJson(fetchImpl, {
       );
     }
     try {
+      if (endpoint === 'ilink/bot/getupdates' || endpoint === 'ilink/bot/sendmessage') {
+        // A 64-bit id and its quoted reference must survive the wire round trip exactly.
+        return JSON.parse(await response.text(), (key, value, context) => {
+          if ((key === 'message_id' || key === 'msg_id') && typeof value === 'number' && !Number.isSafeInteger(value)) {
+            return /^\d+$/u.test(context?.source) ? context.source : undefined;
+          }
+          return value;
+        });
+      }
       return await response.json();
     } catch (error) {
       throw new WeixinApiError('invalid-response', '微信服务返回了无法解析的响应。', { cause: error });
@@ -503,7 +512,9 @@ async function requestJson(fetchImpl, {
 // `timeout`, `http-error` and `send-rejected` may already have been delivered. iLink does not
 // deduplicate by `client_id`, so the caller keeps one id for every attempt of the same chunk and
 // accepts that a request which reached the service just before the socket died can still arrive twice.
-async function requestTextSend(fetchImpl, createRequest, { signal }) {
+async function requestTextSend(fetchImpl, createRequest, { signal, retryNetworkError }) {
+  // A steward reply or notice cannot safely be repeated after a lost response.
+  if (!retryNetworkError) return requestJson(fetchImpl, createRequest());
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await requestJson(fetchImpl, createRequest());
@@ -755,7 +766,7 @@ export function createWeixinApi({ fetchImpl = fetch, uploadFetchImpl = fetchImpl
       return true;
     },
 
-    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal }) {
+    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal, retryNetworkError = true }) {
       const recipient = nonEmptyString(toUserId);
       const content = nonEmptyString(text);
       if (!recipient || !content) throw new TypeError('toUserId and text are required');
@@ -779,7 +790,7 @@ export function createWeixinApi({ fetchImpl = fetch, uploadFetchImpl = fetchImpl
           },
           base_info: baseInfo(),
         },
-      }), { signal });
+      }), { signal, retryNetworkError });
       const sendRejection = rejectedProviderResponse(response);
       if (sendRejection) {
         throw new WeixinApiError(

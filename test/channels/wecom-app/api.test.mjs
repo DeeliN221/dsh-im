@@ -125,6 +125,49 @@ test('WecomAppApi caches tokens and posts message/send payloads', async () => {
   assert.equal(normalizeApiBaseUrl('https://proxy.example.com/'), 'https://proxy.example.com');
 });
 
+test('WecomAppApi checks permission again after loading the token and rejects undelivered private messages', async () => {
+  let active = true;
+  const answers = [{invaliduser: 'owner'}, {invaliduser: ['owner']}, {unlicenseduser: 'owner'}, {invaliduser: ''}];
+  const api = new WecomAppApi({
+    corpId: CORP_ID, corpSecret: 'test', agentId: '100',
+    fetchImpl: async url => {
+      if (String(url).includes('/cgi-bin/gettoken')) {
+        active = false;
+        return Response.json({errcode: 0, access_token: 'test'});
+      }
+      return Response.json({errcode: 0, ...answers.shift()});
+    },
+  });
+  const input = {userId: 'owner', content: '进度'};
+  await assert.rejects(api.sendText({...input, checkDelivery() {
+    if (!active) throw new Error('canceled');
+  }}), /canceled/);
+  assert.equal(answers.length, 4);
+  for (let index = 0; index < 3; index++) await assert.rejects(api.sendText(input), {code: 'invalid-user'});
+  assert.equal((await api.sendText(input)).errcode, 0);
+});
+
+test('ordinary app messages retain the token request error when no steward is attached', async () => {
+  const api = new WecomAppApi({
+    corpId: CORP_ID, corpSecret: 'test', agentId: '100',
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  await assert.rejects(api.sendText({userId: 'owner', content: '进度'}), {code: 'network-failed'});
+});
+
+test('WecomAppApi requires a successful HTTP status and an explicit provider acknowledgement', async () => {
+  const replies = [new Response(null, {status: 503}), Response.json({errcode: 0}, {status: 500}),
+    Response.json({}), Response.json({errcode: null}), Response.json({errcode: ''}), Response.json({errcode: '0'})];
+  const api = new WecomAppApi({
+    corpId: CORP_ID, corpSecret: 'test', agentId: '100',
+    fetchImpl: async url => String(url).includes('/cgi-bin/gettoken')
+      ? Response.json({errcode: 0, access_token: 'test'}) : replies.shift(),
+  });
+  const send = () => api.sendText({userId: 'owner', content: '进度'});
+  for (let index = 0; index < 5; index++) await assert.rejects(send(), {code: 'bad-response'});
+  assert.equal((await send()).errcode, '0');
+});
+
 test('WecomAppApi maps the trusted-IP error with an actionable hint', async () => {
   const api = new WecomAppApi({
     corpId: CORP_ID,

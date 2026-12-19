@@ -1,3 +1,4 @@
+import { providerMessageIdsFor } from '../shared/semantic/delivery.mjs';
 import { createConnectionDiagnostics, atConnectionStage } from '../shared/connection-error.mjs';
 import { WSAuthFailureError, WSClient, WSReconnectExhaustedError } from '@wecom/aibot-node-sdk';
 
@@ -32,6 +33,8 @@ export class WecomRuntime {
   #state;
   #contextEnhancement;
   #accessPolicy;
+  #createSteward;
+  #steward;
   #logger;
   #diagnostics;
   #replyTimeoutMs;
@@ -55,6 +58,7 @@ export class WecomRuntime {
     state,
     contextEnhancement,
     accessPolicy,
+    createSteward,
     logger = console,
     replyTimeoutMs = 600_000,
     streamRotateAfterMs = 510_000,
@@ -73,6 +77,7 @@ export class WecomRuntime {
     this.#state = state;
     this.#contextEnhancement = contextEnhancement;
     this.#accessPolicy = accessPolicy;
+    this.#createSteward = createSteward;
     this.#logger = logger; this.#diagnostics = createConnectionDiagnostics({ channel: 'wecom', logger });
     this.#createBridge = createBridge;
     this.#replyTimeoutMs = replyTimeoutMs;
@@ -108,6 +113,7 @@ export class WecomRuntime {
     this.#status.wecomConnectionState = 'connecting';
     this.#status.lastError = null; this.#status.error = null; this.#diagnostics.clear();
     await atConnectionStage('harness.check', () => this.#harness.ensureRunning());
+    signal.throwIfAborted();
     this.#status.harnessReachable = true;
 
     // The SDK's own logger reports reply ack errors (errcode/errmsg) that are
@@ -128,19 +134,26 @@ export class WecomRuntime {
       throw new TypeError('Enterprise WeChat client factory returned an invalid client');
     }
     this.#client = client;
-    this.#bridge = this.#createBridge({
-      client,
-      harness: this.#harness,
-      state: this.#state,
-      contextEnhancement: this.#contextEnhancement,
-      accessPolicy: this.#accessPolicy,
-      status: this.#status,
-      logger: this.#logger,
-      replyTimeoutMs: this.#replyTimeoutMs,
-      streamRotateAfterMs: this.#streamRotateAfterMs,
-      streamSilentProbeMs: this.#streamSilentProbeMs,
-      signal,
-    });
+    try {
+      this.#steward = this.#createSteward?.(this, this.#accessPolicy);
+      this.#bridge = this.#createBridge({
+        steward: this.#steward,
+        client,
+        harness: this.#harness,
+        state: this.#state,
+        contextEnhancement: this.#contextEnhancement,
+        accessPolicy: this.#accessPolicy,
+        status: this.#status,
+        logger: this.#logger,
+        replyTimeoutMs: this.#replyTimeoutMs,
+        streamRotateAfterMs: this.#streamRotateAfterMs,
+        streamSilentProbeMs: this.#streamSilentProbeMs,
+        signal,
+      });
+    } catch (error) {
+      await this.#stopActive();
+      throw error;
+    }
 
     let readyResolve;
     let readyReject;
@@ -184,14 +197,21 @@ export class WecomRuntime {
       this.#status.lastError = this.#status.error.message;
       this.#logger.warn?.(`[dsh-im:wecom] bot ${this.#config.botId} connection error`);
     };
-    const onMessage = (frame) => this.#bridge?.accept(frame);
+    const handle = async (frame, method) => {
+      if (this.#client !== client || signal.aborted) return;
+      if (frame?.body?.aibotid != null && frame.body.aibotid !== this.#config.remoteBotId) return;
+      try { await this.#bridge?.[method](frame); }
+      catch (error) {
+        if (!signal.aborted) this.#logger.warn?.(`[dsh-im:wecom] bot ${this.#config.botId} inbound handling failed`);
+      }
+    };
     client.on('authenticated', onAuthenticated);
     client.on('disconnected', onDisconnected);
     client.on('reconnecting', onReconnecting);
     client.on('error', onError);
-    client.on('message', onMessage);
+    client.on('message', (frame) => handle(frame, 'accept'));
     // Menus are opened explicitly with /m or /menu; chat entry stays silent.
-    client.on('event.template_card_event', (frame) => this.#bridge?.acceptEvent(frame));
+    client.on('event.template_card_event', (frame) => handle(frame, 'acceptEvent'));
 
     let timer;
     try {
@@ -259,33 +279,45 @@ export class WecomRuntime {
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain' } = {}) {
+  async sendProactiveText(target, text, { notStarted, signal, checkDelivery, format = 'plain' } = {}) {
     const chatId = typeof target?.route?.chatId === 'string'
       ? target.route.chatId.trim() : '';
     if ((target?.kind !== 'user' && target?.kind !== 'group') || !chatId) {
+      if (notStarted) throw notStarted('bad-request');
       const error = new TypeError('Invalid Enterprise WeChat proactive delivery target');
       error.code = 'invalid-target';
       throw error;
     }
     if (!this.#status.ready || !this.#client) {
+      if (notStarted) throw notStarted('bot-not-connected');
       const error = new Error('Enterprise WeChat runtime is not connected');
       error.code = 'bot-not-connected';
       throw error;
     }
-    signal?.throwIfAborted();
+    const active = this.#runtimeController.signal;
+    const sendSignal = signal ? AbortSignal.any([active, signal]) : active;
+    if (sendSignal.aborted && notStarted) throw notStarted('aborted');
+    sendSignal.throwIfAborted();
     // At most three UTF-8 bytes per UTF-16 unit: stay within the existing
     // bridge's 18,000-byte budget while keeping Markdown structures intact.
     const chunks = format === 'markdown' ? chunkMarkdownText(text, 6_000) : [text];
+    const client = this.#client;
+    const messageIds = [];
     for (const content of chunks) {
-      signal?.throwIfAborted();
-      await this.#client.sendMessage(chatId, {
+      sendSignal.throwIfAborted();
+      checkDelivery?.();
+      if (!this.#status.ready || client !== this.#client) throw new Error('Enterprise WeChat account changed during delivery');
+      const result = await client.sendMessage(chatId, {
         msgtype: 'markdown', markdown: { content },
       });
+      messageIds.push(...providerMessageIdsFor(result));
     }
-    return { sent: true };
+    return messageIds.length ? { sent: true, messageIds } : { sent: true };
   }
 
   async #stopActive() {
+    this.#steward?.dispose();
+    this.#steward = undefined;
     const client = this.#client;
     const bridge = this.#bridge;
     this.#client = null;

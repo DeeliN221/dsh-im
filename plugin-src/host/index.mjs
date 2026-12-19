@@ -32,6 +32,7 @@ import { sessionChannelProjection } from './session-channel-projection.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 import { installChannelListRpc } from './channel-list-rpc.mjs';
 import { rootScope } from './root-scope.mjs';
+import { createStewardRuntime } from './steward.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -40,7 +41,7 @@ export const inject = [
   'typertGateway',
 ];
 
-function channelConfig(config, name, deliveryService) {
+function channelConfig(config, name, deliveryService, steward) {
   const channel = {
     ...(config.dshHome ? { dshHome: config.dshHome } : {}),
     ...(config.groupByAgentPreset === undefined ? {} : { groupByAgentPreset: config.groupByAgentPreset }),
@@ -49,7 +50,8 @@ function channelConfig(config, name, deliveryService) {
   const withAuthority = config.rpcAuthority === undefined
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
-  return name === 'office' ? withAuthority : { ...withAuthority, deliveryService };
+  if (name === 'office') return withAuthority;
+  return { ...withAuthority, deliveryService, ...(['weixin', 'feishu', 'wecom', 'wecomApp'].includes(name) ? { steward } : {}) };
 }
 
 export function createImHostPlugin(internals = {}) {
@@ -107,6 +109,7 @@ export function createImHostPlugin(internals = {}) {
     name,
     inject,
     async apply(ctx, config = {}) {
+      const steward = createStewardRuntime();
       const unavailableSessionSyncChannels = channels
         .map(([channel]) => channel)
         .filter((channel) => channel !== 'office'
@@ -168,12 +171,23 @@ export function createImHostPlugin(internals = {}) {
           listTargets: async (botId) => (await deliveryService.listTargets(botId)).targets,
           createTarget: (botId, target) => deliveryService.createTarget(botId, target),
           listBots: () => deliveryService.listBots(),
+          stewardRoute: (channel, botId, account, senderId, chatId) => (
+            steward.stewardRoute(channel, botId, account, senderId, chatId)
+          ),
+          sendSteward: (route, text, options) => steward.sendSteward(route, text, options),
+          canSteward: (route, options) => steward.canSteward(route, options),
+          stewardEndpoints: () => steward.stewardEndpoints(),
         }));
       }
       const activate = async (readyCtx) => {
-        await activateChannels(readyCtx, config, deliveryService);
+        await activateChannels(readyCtx, config, deliveryService, steward);
       };
       if (typeof ctx?.inject === 'function') {
+        ctx.inject(['dshImSteward'], (stewardCtx) => {
+          const detach = steward.attach(stewardCtx.dshImSteward);
+          if (typeof stewardCtx.effect === 'function') stewardCtx.effect(() => detach);
+          else return detach;
+        });
         await ctx.inject(
           ['sessionController', 'workspaceController'],
           activate,
@@ -190,7 +204,7 @@ export function createImHostPlugin(internals = {}) {
     },
   });
 
-  async function activateChannels(ctx, config, deliveryService) {
+  async function activateChannels(ctx, config, deliveryService, steward) {
     // Bind the bot message language before any channel connects, so the first
     // command menu a platform stores is already in the interface language.
     const hostLanguage = startHostLanguage(ctx, config);
@@ -262,7 +276,7 @@ export function createImHostPlugin(internals = {}) {
     // Start them together so a slow channel cannot leave later routes absent.
     await Promise.all(channels.map(async ([channel, start]) => {
       try {
-        await start(ctx, channelConfig(config, channel, deliveryService));
+        await start(ctx, channelConfig(config, channel, deliveryService, steward));
       } catch (error) {
         failures.push(error);
         logger.error?.(`[dsh-im] failed to activate ${channel}; continuing with the remaining channels`, error);

@@ -1,3 +1,4 @@
+import { channelStewardFactory, stewardAccountFor } from '../shared/steward-production.mjs';
 import { getGroupHistoryStore } from '../../group-history-runtime.mjs';
 import { getImageInputSettingsStore } from '../../../../src/channels/shared/image-input-settings-store.mjs';
 import { t } from '../../../../src/channels/shared/i18n.mjs';
@@ -82,6 +83,41 @@ export function createFeishuWebSocketAgent(
 ) {
   const proxyUrl = webSocketProxyUrl(env);
   return proxyUrl ? createAgent(proxyUrl) : undefined;
+}
+
+function feishuStewardFactory(steward, configStore, botId, config, appSecret, verifyApp) {
+  const { appId, domain, botOpenId } = config;
+  if (!steward || !appId || !domain || !botOpenId) return undefined;
+  const fingerprint = stewardAccountFor('feishu', config);
+  return (runtime, policy, signal) => {
+    let verified;
+    let verifying;
+    const exists = () => {
+      const current = configStore.getBot(botId);
+      return !signal.aborted && Boolean(current && stewardAccountFor('feishu', current) === fingerprint);
+    };
+    // The dispatch plugin may attach after the socket opens. Only verify on first use.
+    const verify = async () => {
+      const bot = await verifyApp({ appId, appSecret, domain, signal });
+      signal.throwIfAborted();
+      if (!exists() || bot?.openId !== botOpenId) throw new Error('Feishu bot identity changed');
+      verified = fingerprint;
+      return verified;
+    };
+    return channelStewardFactory(steward, 'feishu', {
+      botId, exists,
+      account() {
+        if (!exists() || !steward.service()) throw new Error('Feishu steward unavailable');
+        if (verified) return verified;
+        verifying ??= verify().finally(() => { verifying = undefined; });
+        return verifying;
+      },
+      cachedAccount: () => verified,
+      send: (active, openId, text, options) => active.sendProactiveText(
+        { kind: 'user', route: { openId } }, text, { ...options, format: 'plain' },
+      ),
+    })(runtime, policy);
+  };
 }
 
 function pluginPaths(config) {
@@ -268,6 +304,7 @@ export async function createProductionController(ctx, config = {}, internals = {
       }
       return new Runtime({
         lark,
+        createSteward: feishuStewardFactory(config.steward, configStore, id, botConfig, appSecret, verifyApp),
         consumerMode: botConfig.consumerMode,
         acceptExternal,
         botId: id,
