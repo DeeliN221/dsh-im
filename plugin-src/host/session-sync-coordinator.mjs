@@ -33,7 +33,13 @@ export const TURN_INPUT_ORIGINS = Object.freeze({ im: 'im', web: 'web', internal
 const MEANINGFUL_ORIGINS = new Set([TURN_INPUT_ORIGINS.im, TURN_INPUT_ORIGINS.web]);
 
 /** Kinds whose turn is started by the Host rather than by a reader. */
-const INTERNAL_KINDS = new Set(['schedule', 'user-question-reply']);
+const INTERNAL_KINDS = new Set(['schedule', 'user-question-reply', 'turn-guard']);
+
+/**
+ * Self-check prompts close the human request they continue; a turn made of
+ * only these prompts is never delivered into the chat as a new answer.
+ */
+const CONTINUATION_KINDS = new Set(['turn-guard']);
 
 function completedTurn(reason) {
   return (typeof reason === 'string' ? reason : reason?.kind) === 'completed';
@@ -233,6 +239,11 @@ export function createSessionSyncCoordinator({
 
   const onUserMessage = async (sessionId, state, event, originHint) => {
     if (event.surfaceOp !== 'append') return;
+    if (CONTINUATION_KINDS.has(event.data?.source?.kind)) {
+      if (state.origin === null) state.continuation = true;
+      state.sawInternal = true;
+      return;
+    }
     const origin = classifyTurnInput(event.data?.source, { imOwned: originHint === 'im' });
     // Only a message that says where the reader was may own the turn. A service
     // injection — the runtime context the Host prepends, a reminder, a notice —
@@ -270,12 +281,16 @@ export function createSessionSyncCoordinator({
     const serviceTurn = state.origin === null && state.sawInternal === true;
     const mirroredTurn = state.origin === TURN_INPUT_ORIGINS.web;
     if (!mirroredTurn && !serviceTurn) return;
+    // A self-check round continues the same human request: its text belongs
+    // to the session, not to a new chat message. A human input that surfaced
+    // in the same turn clears the silence (origin is then im/web).
+    if (state.continuation && state.origin === null) return;
     const settings = await readSettings(state);
     if (!settings.deliverModelAnswers || !completedTurn(event.data?.reason)) return;
     // An answer the reader cannot connect to their own input is worse than no
     // answer at all: a turn whose input mirror failed stays silent.
     if (state.echoFailed) return;
-    const text = state.assistant.text;
+    const text = state.assistant.finalText;
     if (!text) return;
     // The card carries the answer itself, so it gets the text without the icon
     // label that marks a delivered message.
@@ -298,6 +313,7 @@ export function createSessionSyncCoordinator({
         turn,
         origin: null,
         sawInternal: false,
+        continuation: false,
         settings: null,
         echoed: new Set(),
         echoFailed: false,

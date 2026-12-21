@@ -39,7 +39,13 @@ import {
   validHarnessQuestion,
 } from '../shared/harness-question.mjs';
 import { HarnessApprovalQueue } from '../shared/harness-approval.mjs';
-import { accumulateFinalAssistantText, AssistantTextAccumulator, textFromHarnessContent } from '../shared/harness-client.mjs';
+import {
+  accumulateFinalAssistantText,
+  AssistantTextAccumulator,
+  assistantMessageToolMeta,
+  textFromHarnessContent,
+  turnStatusOfArguments,
+} from '../shared/harness-client.mjs';
 import { guardAssistantText } from '../shared/assistant-text-guard.mjs';
 import { registerSessionSyncMirror } from '../shared/session-sync-registry.mjs';
 import { extractCompletedTurnAnswer } from '../shared/deferred-delivery.mjs';
@@ -4606,7 +4612,24 @@ export class FeishuHarnessBridge {
   }
 
   async #finishSessionSyncMirror(mirror, text, reason = 'completed') {
-    if (mirror.finishedAt) return mirror.result?.ok === true && mirror.result.text === text;
+    if (mirror.finishedAt) {
+      return mirror.continuation ? true : mirror.result?.ok === true && mirror.result.text === text;
+    }
+    if (mirror.continuation) {
+      // A self-check round only closes the same human request. It carries no
+      // user-facing step, so drop its local state instead of sealing a card.
+      clearTimeout(this.#sessionSyncIdleTimers.get(mirror.key));
+      this.#sessionSyncIdleTimers.delete(mirror.key);
+      this.#sessionSyncTurns.delete(mirror.key);
+      const card = this.#stepCards.get(mirror.key);
+      if (card) {
+        if (card.messageId === null) this.#stepCards.delete(mirror.key);
+        else await this.#finishStepCard(mirror.key, { answerText: '' });
+      }
+      mirror.result = { ok: true, text: '' };
+      mirror.finishedAt = Date.now();
+      return true;
+    }
     const recovering = mirror.recovered;
     if (mirror.recovered) {
       const events = await this.#mirrorHistory(mirror.sessionId, mirror.turn);
@@ -4662,7 +4685,12 @@ export class FeishuHarnessBridge {
       const targets = await this.#sessionSyncTargetsFor(sessionId);
       const target = (Array.isArray(targets) ? targets : []).find((item) => item.botId === this.#botId);
       if (!target?.openId || !target?.targetId || this.#signal?.aborted) return;
-      mirror = { key, sessionId, turn, target, assistant: new AssistantTextAccumulator(), pendingStep: null, lastSeq: -1 };
+      mirror = {
+        key, sessionId, turn, target,
+        assistant: new AssistantTextAccumulator(),
+        pendingStep: null, lastSeq: -1,
+        continuation: false, humanInput: false,
+      };
       this.#sessionSyncTurns.set(key, mirror);
       this.#sessionSyncCurrentTurns.set(sessionId, turn);
       const saved = this.#state.mirrorEntries?.().find(([entryKey]) => entryKey === key)?.[1];
@@ -4684,7 +4712,18 @@ export class FeishuHarnessBridge {
     const openId = mirror.target.openId;
     if (type === 'user/message' && event.surfaceOp === 'append') {
       const source = event.data?.source;
+      if (source?.kind === 'turn-guard') {
+        // The goal driver's self-check prompt continues the same human request:
+        // never echo it, and keep its turn out of the chat unless a human
+        // input resurfaces in the same turn.
+        if (!mirror.humanInput) mirror.continuation = true;
+        return;
+      }
       if (isToolJobCompletion(source) || source?.kind === 'runtime-context' || source?.form === 'snapshot') return;
+      if (source?.kind === 'user') {
+        mirror.humanInput = true;
+        mirror.continuation = false;
+      }
       // Goal rounds carry a `<goal_round>` driver prompt: announce the round
       // instead of echoing that machine text into the chat.
       const text = source?.kind === 'goal'
@@ -4696,20 +4735,31 @@ export class FeishuHarnessBridge {
           { kind: 'message', text: `> 👤 **我问：**${excerpt.replaceAll('\n', '\n> ')}` }, { billable: false });
       }
     } else if (type === 'tool/call') {
-      if (mirror.pendingStep) {
+      if (mirror.continuation) return;
+      const toolName = event.data?.name ?? '';
+      const terminalDone = toolName === 'turn_status'
+        && turnStatusOfArguments(event.data?.arguments) === 'done';
+      mirror.assistant.noteToolCall(event.data?.step, toolName, event.data?.arguments);
+      if (mirror.pendingStep && !terminalDone) {
         this.#morphStepCardAnswerToNote(key, mirror.pendingStep);
         mirror.pendingStep = null;
       }
-      await this.#appendStepCardUpdate(key, openId, null, this.#stepCardToolBlock({
-        name: event.data?.name ?? '',
-        arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
-      }), { billable: false });
+      if (!terminalDone) {
+        await this.#appendStepCardUpdate(key, openId, null, this.#stepCardToolBlock({
+          name: toolName,
+          arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
+        }), { billable: false });
+      }
     } else if (type === 'assistant/message' && event.surfaceOp === 'append' && event.data?.interrupted !== true) {
-      const text = guardAssistantText(textFromHarnessContent(event.data?.message?.content));
+      if (mirror.continuation) return;
+      const content = event.data?.message?.content;
+      const text = guardAssistantText(textFromHarnessContent(content));
       if (text.trim()) {
-        mirror.assistant.setCanonical(event.data?.step, text);
-        mirror.pendingStep = text;
-        this.#streamStepCardAnswer(key, openId, null, text);
+        mirror.assistant.setCanonical(event.data?.step, text, assistantMessageToolMeta(content));
+        if (!mirror.assistant.isClosingStep(event.data?.step)) {
+          mirror.pendingStep = text;
+          this.#streamStepCardAnswer(key, openId, null, text);
+        }
       }
     } else if (type === 'turn/end') {
       const reason = typeof event.data?.reason === 'string' ? event.data.reason : event.data?.reason?.kind;
@@ -4826,23 +4876,31 @@ export class FeishuHarnessBridge {
       return;
     }
     if (type === 'tool/call') {
-      if (round.pendingStep) {
+      const toolName = event.data?.name ?? '';
+      const terminalDone = toolName === 'turn_status'
+        && turnStatusOfArguments(event.data?.arguments) === 'done';
+      round.assistant.noteToolCall(event.data?.step, toolName, event.data?.arguments);
+      if (round.pendingStep && !terminalDone) {
         this.#morphStepCardAnswerToNote(round.key, round.pendingStep);
         round.pendingStep = null;
       }
-      await this.#appendStepCardUpdate(round.key, round.chatId, round.replyToMessageId,
-        this.#stepCardToolBlock({
-          name: event.data?.name ?? '',
-          arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
-        }), { billable: false });
+      if (!terminalDone) {
+        await this.#appendStepCardUpdate(round.key, round.chatId, round.replyToMessageId,
+          this.#stepCardToolBlock({
+            name: toolName,
+            arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
+          }), { billable: false });
+      }
       return;
     }
     if (type === 'assistant/message'
       && event.surfaceOp === 'append'
       && event.data?.interrupted !== true) {
-      const text = guardAssistantText(textFromHarnessContent(event.data?.message?.content));
+      const content = event.data?.message?.content;
+      const text = guardAssistantText(textFromHarnessContent(content));
       if (!text.trim()) return;
-      round.assistant.setCanonical(event.data?.step, text);
+      round.assistant.setCanonical(event.data?.step, text, assistantMessageToolMeta(content));
+      if (round.assistant.isClosingStep(event.data?.step)) return;
       round.pendingStep = text;
       this.#streamStepCardAnswer(round.key, round.chatId, round.replyToMessageId, text);
       return;
@@ -5001,7 +5059,7 @@ export class FeishuHarnessBridge {
   }
 
   async #deliverToolJobResult(round) {
-    const text = round.assistant.text.trim();
+    const text = round.assistant.finalText.trim();
     const route = this.#conversationRoutes.get(round.key);
     const thread = isTopicKey(round.key);
     if (!text || !route || (thread && !route.replyToMessageId)) return;
@@ -6275,8 +6333,13 @@ export class FeishuHarnessBridge {
           if (liveCot) {
             await cot.handle(update);
             if (update.type === 'assistant-message') {
-              liveFinalAnswer.setCanonical(update.step, update.text);
-            } else if (update.type === 'tool') {
+              liveFinalAnswer.setCanonical(update.step, update.text, {
+                hasToolCall: update.hasToolCall === true || update.turnStatus != null,
+                turnStatus: update.turnStatus ?? null,
+              });
+            } else if (update.type === 'tool' && update.turnStatus !== 'blocked') {
+              // A blocked declaration carries the user-facing reason; keep it
+              // when the following step justifies the block.
               liveFinalAnswer.clear();
             }
             return;

@@ -14110,3 +14110,97 @@ for (const direct of [true, false]) {
     if (!direct) assert.match(JSON.stringify(asked[0].content), /查一下/u);
   });
 }
+
+test('step push live_cot mode keeps the blocked declaration beside its justification', async () => {
+  const fixture = stateFixture();
+  const sent = [];
+  const writes = [];
+  const channel = {
+    ...stepPushChannel(),
+    createCot: async () => ({ cotId: 'cot-live-blocked', messageId: 'om-cot-blocked' }),
+    writeCotEvents: async (_handle, events) => writes.push(...events),
+    completeCot: async () => {},
+  };
+  const bridge = new FeishuHarnessBridge({
+    client: stepPushTextClient((text) => sent.push(text)),
+    channel,
+    harness: stepPushHarness(async (_sessionId, _text, options) => {
+      await options.onUpdate({ type: 'turn-start', turn: 6 });
+      await options.onUpdate({
+        type: 'assistant-message',
+        turn: 6,
+        step: 1,
+        text: '需要你批准删除操作。',
+        hasToolCall: true,
+        turnStatus: 'blocked',
+      });
+      await options.onUpdate({
+        type: 'tool',
+        turn: 6,
+        step: 1,
+        name: 'turn_status',
+        callId: 'call-blocked',
+        arguments: '{"status":"blocked"}',
+        turnStatus: 'blocked',
+      });
+      await options.onUpdate({
+        type: 'assistant-message',
+        turn: 6,
+        step: 2,
+        text: '请确认。',
+      });
+      await options.onUpdate({ type: 'turn-end', turn: 6, reason: { kind: 'completed' } });
+      return '需要你批准删除操作。\n\n请确认。';
+    }),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'live_cot',
+  });
+
+  await bridge.accept(event('om_live_cot_blocked', '删掉它'));
+  await bridge.waitForIdle();
+
+  assert.deepEqual(sent, ['需要你批准删除操作。\n\n请确认。']);
+});
+
+test('step push streaming_card mode sends the turn_status(done) answer as the final step', async () => {
+  const fixture = stateFixture();
+  const sent = [];
+  const { client, patches } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness: stepPushHarness(async (_sessionId, _text, options) => {
+      await options.onUpdate({ type: 'turn-start', turn: 7 });
+      await options.onUpdate({ type: 'assistant-message', step: 0, text: '我先检查日志' });
+      await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"tail log"}' });
+      // The real HarnessReplyTracker hides turn_status(done) and the closing
+      // step; the declaration answer is the last assistant-message update.
+      await options.onUpdate({
+        type: 'assistant-message',
+        step: 1,
+        text: '真实答复：日志正常。',
+        hasToolCall: true,
+        turnStatus: 'done',
+      });
+      await options.onUpdate({ type: 'turn-end', turn: 7, reason: { kind: 'completed' } });
+      return '我先检查日志\n\n真实答复：日志正常。';
+    }),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+
+  await bridge.accept(event('om_card_ts', '看看日志'));
+  await bridge.waitForIdle();
+
+  const card = JSON.stringify(patches.at(-1)?.content ?? {});
+  assert.match(card, /真实答复：日志正常。/);
+  assert.ok(!sent.some((line) => line.includes('真实答复：日志正常。')), 'the answer stays in the card');
+});

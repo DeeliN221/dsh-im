@@ -604,3 +604,46 @@ for (const interruption of ['rebind', 'abort']) {
     assert.equal(f.replies.filter(reply => reply.data.content.includes('目标自动续跑')).length, 0);
   });
 }
+
+test('a goal round answer drops the closing restatement after turn_status(done)', async t => {
+  const f = await fixture(t, { resolver: async () => [syncedTarget] });
+  const turn = 20;
+  for (const event of [
+    { type: 'turn/start', seq: 2000, data: { turn } },
+    {
+      type: 'user/message', seq: 2001, surfaceOp: 'append',
+      data: {
+        source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        content: [{ type: 'text', text: '<goal_round>\nRound: 1' }],
+      },
+    },
+    {
+      type: 'assistant/message', seq: 2002, surfaceOp: 'append',
+      data: {
+        turn,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '真实答复：流程已恢复。' },
+            { type: 'tool-call', id: 'c1', name: 'turn_status', arguments: '{"status":"done"}' },
+          ],
+        },
+      },
+    },
+    {
+      type: 'tool/call', seq: 2003, surfaceOp: 'append',
+      data: { turn, step: 1, name: 'turn_status', callId: 'c1', arguments: '{"status":"done"}' },
+    },
+    {
+      type: 'assistant/message', seq: 2004, surfaceOp: 'append',
+      data: { turn, step: 2, message: { content: [{ type: 'text', text: '已收尾。' }] } },
+    },
+    { type: 'turn/end', seq: 2005, data: { turn, reason: { kind: 'completed' } } },
+  ]) f.emit(event);
+  await f.drain();
+
+  const cards = JSON.stringify([...f.visible.values()]);
+  assert.match(cards, /真实答复：流程已恢复。/);
+  assert.doesNotMatch(cards, /已收尾/);
+  assert.doesNotMatch(cards, /turn_status/);
+});

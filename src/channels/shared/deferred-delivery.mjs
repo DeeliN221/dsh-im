@@ -1,4 +1,8 @@
-import { AssistantTextAccumulator, accumulateFinalAssistantText } from './harness-client.mjs';
+import {
+  AssistantTextAccumulator,
+  accumulateAssistantText,
+  accumulateFinalAssistantText,
+} from './harness-client.mjs';
 
 export const MAX_DEFERRED_PER_KEY = 4;
 
@@ -22,20 +26,14 @@ function orderedEvents(entries) {
     .sort((left, right) => (left.seq ?? -1) - (right.seq ?? -1));
 }
 
-function textFromContent(content) {
-  if (!Array.isArray(content)) return '';
-  return content
-    .flatMap((block) => (block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []))
-    .join('\n')
-    .trim();
-}
-
 /**
  * Extract the final answer of one completed turn from durable history events.
  *
  * Reuses HarnessReplyTracker text accumulation: chunk deltas accumulate per
  * (step, part index); a canonical assistant/message replaces its step; steps
- * join with a blank line. finalAnswerOnly discards text before tool calls.
+ * join with a blank line. A trailing `turn_status(done)` closing reply is
+ * excluded; finalAnswerOnly discards text before tool calls while keeping the
+ * answer written beside a terminal declaration.
  * `turn` omitted → prefer the latest completed answer.
  * Returns `{ found, turn, text, reason, endSeq }`; `found: false` when the
  * turn ended without a completed final answer (stopped/failed/empty/
@@ -51,14 +49,12 @@ export function extractCompletedTurnAnswer(entries, { turn, finalAnswerOnly = fa
       if (event.seq > turnEnd.seq || event.data?.turn !== turnEnd.data.turn) continue;
       if (finalAnswerOnly === true) {
         accumulateFinalAssistantText(accumulator, event);
-      } else if (event.type === 'assistant/chunk' && event.data?.chunk?.type === 'text-delta') {
-        accumulator.appendDelta(event.data.step, event.data.chunk.index, event.data.chunk.text);
-      } else if (event.type === 'assistant/message') {
-        accumulator.setCanonical(event.data.step, textFromContent(event.data.message?.content));
+      } else {
+        accumulateAssistantText(accumulator, event);
       }
       if (event.type === 'assistant/message') interrupted = event.data.interrupted === true;
     }
-    return { text: accumulator.text, interrupted };
+    return { text: finalAnswerOnly === true ? accumulator.finalText : accumulator.text, interrupted };
   }
 
   function scan(matchTurn, acceptAnyTerminal = false) {

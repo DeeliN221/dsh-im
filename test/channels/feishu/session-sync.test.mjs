@@ -747,3 +747,67 @@ test('overflow recovery stops at the first expired chunk', async t => {
   t.mock.timers.tick(60_000); await f.drain();
   assert.equal(f.patches.length, 1);
 });
+
+test('a turn-guard self-check turn opens no card and sends no chat message', async t => {
+  const f = await fixture(t);
+  const turn = 50;
+  for (const event of [
+    { type: 'turn/start', seq: 5000, data: { turn } },
+    {
+      type: 'user/message', seq: 5001, surfaceOp: 'append',
+      data: {
+        turn,
+        source: { kind: 'turn-guard', round: 1 },
+        content: [{ type: 'text', text: '<turn_guard>\n任务自检（第 1/3 轮）' }],
+      },
+    },
+    {
+      type: 'assistant/message', seq: 5002, surfaceOp: 'append',
+      data: { turn, step: 1, message: { content: [{ type: 'text', text: '没问题，已收尾。' }] } },
+    },
+    { type: 'turn/end', seq: 5003, data: { turn, reason: { kind: 'completed' } } },
+  ]) f.emit(event);
+  await f.drain();
+
+  assert.equal(f.creates.length, 0, 'the self-check round renders no card');
+  assert.deepEqual(f.texts, [], 'and no text delivery either');
+  assert.equal(JSON.stringify([...f.visible.values()]).includes('已收尾'), false);
+});
+
+test('the mirror answer drops the closing restatement after turn_status(done)', async t => {
+  const f = await fixture(t);
+  const turn = 51;
+  for (const event of [
+    { type: 'turn/start', seq: 5100, data: { turn } },
+    scheduled(turn),
+    {
+      type: 'assistant/message', seq: 5102, surfaceOp: 'append',
+      data: {
+        turn,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '真实答复：流程已恢复。' },
+            { type: 'tool-call', id: 'c1', name: 'turn_status', arguments: '{"status":"done"}' },
+          ],
+        },
+      },
+    },
+    {
+      type: 'tool/call', seq: 5103, surfaceOp: 'append',
+      data: { turn, step: 1, name: 'turn_status', callId: 'c1', arguments: '{"status":"done"}' },
+    },
+    {
+      type: 'assistant/message', seq: 5104, surfaceOp: 'append',
+      data: { turn, step: 2, message: { content: [{ type: 'text', text: '已收尾。' }] } },
+    },
+    { type: 'turn/end', seq: 5105, data: { turn, reason: { kind: 'completed' } } },
+  ]) f.emit(event);
+  await f.drain();
+
+  const cards = JSON.stringify([...f.visible.values()]);
+  assert.match(cards, /真实答复：流程已恢复。/);
+  assert.doesNotMatch(cards, /已收尾/);
+  assert.doesNotMatch(cards, /turn_status/);
+  assert.deepEqual(f.texts, []);
+});

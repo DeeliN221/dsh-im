@@ -430,13 +430,83 @@ function assistantReasoningText(event) {
   return reasoningFromHarnessContent(event?.data?.message?.content);
 }
 
+/** Parse the declared state of one `turn_status` tool call. */
+export function turnStatusOfArguments(value) {
+  let args = value;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  const status = args.status;
+  return status === 'continue' || status === 'done' || status === 'blocked' ? status : null;
+}
+
+/** Tool-call facts carried by one Harness assistant message payload. */
+export function assistantMessageToolMeta(content) {
+  let hasToolCall = false;
+  let turnStatus = null;
+  for (const part of Array.isArray(content) ? content : []) {
+    if (part?.type !== 'tool-call') continue;
+    hasToolCall = true;
+    if (part.name === 'turn_status') {
+      const status = turnStatusOfArguments(part.arguments ?? part.args ?? part.input);
+      if (status !== null) turnStatus = status;
+    }
+  }
+  return { hasToolCall, turnStatus };
+}
+
+/**
+ * Steps a trailing `turn_status(done)` closing reply would add to an answer.
+ * The base UI's rule: the reply carrying the `done` declaration is the answer;
+ * a later strictly shorter text-only step only restates the protocol closing;
+ * A later tool call makes the work current again, and `continue`/`blocked`
+ * never drop content.
+ */
+function closingStepNumbers(steps) {
+  let lastTextIndex = -1;
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    if (steps[index].text) {
+      lastTextIndex = index;
+      break;
+    }
+  }
+  if (lastTextIndex < 0) return new Set();
+  const lastObserved = steps[steps.length - 1];
+  if (lastObserved.hasToolCall) return new Set();
+  const lastText = steps[lastTextIndex];
+  if (lastText.hasToolCall) return new Set();
+  let declared = null;
+  for (let index = lastTextIndex - 1; index >= 0; index -= 1) {
+    if (steps[index].hasToolCall) {
+      declared = steps[index];
+      break;
+    }
+  }
+  if (!declared || declared.turnStatus !== 'done' || !declared.text) return new Set();
+  // Only a strictly shorter reply is the protocol restatement; equal or longer
+  // text carries new content (the Host UI's documented rule). A question
+  // addressed to the reader is a follow-up, never a closing restatement.
+  if (declared.text.length <= lastText.text.length) return new Set();
+  if (/[?？]/u.test(lastText.text)) return new Set();
+  const closing = new Set();
+  for (let index = lastTextIndex; index >= 0; index -= 1) {
+    const step = steps[index];
+    if (step.step <= declared.step) break;
+    if (step.text) closing.add(step.step);
+  }
+  return closing;
+}
+
 /** Aggregate assistant text in stable step/index order for one Harness Turn. */
 export class AssistantTextAccumulator {
   #steps = new Map();
+  #meta = new Map();
   #legacyText = '';
 
   clear() {
     this.#steps.clear();
+    this.#meta.clear();
     this.#legacyText = '';
   }
 
@@ -450,10 +520,12 @@ export class AssistantTextAccumulator {
     this.#steps.set(stepNumber, parts);
   }
 
-  setCanonical(step, text) {
+  setCanonical(step, text, meta = null) {
+    if (meta && Number.isSafeInteger(step)) this.#noteMeta(step, meta);
     if (typeof text !== 'string' || !text.trim()) return;
     if (!Number.isSafeInteger(step)) {
       this.#steps.clear();
+      this.#meta.clear();
       this.#legacyText = text.trim();
       return;
     }
@@ -461,36 +533,136 @@ export class AssistantTextAccumulator {
     this.#steps.set(step, new Map([[0, text.trim()]]));
   }
 
+  /** Record a separate tool/call event for the step it belongs to. */
+  noteToolCall(step, name, argumentsValue) {
+    if (!Number.isSafeInteger(step)) return;
+    this.#noteMeta(step, {
+      hasToolCall: true,
+      turnStatus: name === 'turn_status' ? turnStatusOfArguments(argumentsValue) : null,
+    });
+  }
+
+  #noteMeta(step, meta) {
+    const existing = this.#meta.get(step) ?? { hasToolCall: false, turnStatus: null };
+    const turnStatus = meta?.turnStatus === 'continue' || meta?.turnStatus === 'done'
+      || meta?.turnStatus === 'blocked'
+      ? meta.turnStatus
+      : existing.turnStatus;
+    this.#meta.set(step, {
+      hasToolCall: existing.hasToolCall || meta?.hasToolCall === true,
+      turnStatus,
+    });
+  }
+
+  #orderedSteps() {
+    const numbers = new Set([...this.#steps.keys(), ...this.#meta.keys()]);
+    return [...numbers].sort((left, right) => left - right).map((step) => {
+      const parts = this.#steps.get(step);
+      const text = parts
+        ? [...parts.entries()]
+          .sort(([left], [right]) => left - right)
+          .map(([, value]) => value)
+          .join('\n')
+          .trim()
+        : '';
+      const meta = this.#meta.get(step);
+      return {
+        step,
+        text,
+        hasToolCall: meta?.hasToolCall === true,
+        turnStatus: meta?.turnStatus ?? null,
+      };
+    });
+  }
+
+  /** Whether this step is only the protocol closing after a `done` reply. */
+  isClosingStep(step) {
+    if (!Number.isSafeInteger(step) || this.#steps.size === 0) return false;
+    return closingStepNumbers(this.#orderedSteps()).has(step);
+  }
+
   get text() {
     // Inspect the assembled snapshot so a tag split across deltas cannot
     // bypass the guard. Keep the raw parts for later canonical corrections.
     if (this.#steps.size === 0) return guardAssistantText(this.#legacyText);
-    const text = [...this.#steps.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([, parts]) => [...parts.entries()]
-        .sort(([left], [right]) => left - right)
-        .map(([, text]) => text)
-        .join('\n')
-        .trim())
-      .filter(Boolean)
+    const steps = this.#orderedSteps();
+    const closing = closingStepNumbers(steps);
+    const text = steps
+      .filter((step) => step.text && !closing.has(step.step))
+      .map((step) => step.text)
       .join('\n\n');
     return guardAssistantText(text);
+  }
+
+  /** Text after the last tool boundary, keeping a terminal declaration reply. */
+  get finalText() {
+    if (this.#steps.size === 0) return guardAssistantText(this.#legacyText);
+    const steps = this.#orderedSteps();
+    const closing = closingStepNumbers(steps);
+    let lastToolIndex = -1;
+    for (let index = steps.length - 1; index >= 0; index -= 1) {
+      if (steps[index].hasToolCall) {
+        lastToolIndex = index;
+        break;
+      }
+    }
+    const keep = (step) => step.text && !closing.has(step.step);
+    if (lastToolIndex < 0) {
+      return guardAssistantText(steps.filter(keep).map((step) => step.text).join('\n\n'));
+    }
+    const lastTool = steps[lastToolIndex];
+    const declared = (lastTool.turnStatus === 'done' || lastTool.turnStatus === 'blocked')
+      && lastTool.text
+      ? lastTool.text
+      : '';
+    const later = steps.slice(lastToolIndex + 1).filter(keep).map((step) => step.text);
+    return guardAssistantText([declared, ...later].filter(Boolean).join('\n\n'));
+  }
+}
+
+/** Accumulate every assistant step of one Turn, closing replies excluded. */
+export function accumulateAssistantText(accumulator, event) {
+  if (event.type === 'tool/call') {
+    if (Number.isSafeInteger(event.data?.step)) {
+      accumulator.noteToolCall(event.data.step, event.data?.name, event.data?.arguments);
+    }
+  } else if (event.type === 'assistant/chunk' && event.data?.chunk?.type === 'text-delta') {
+    accumulator.appendDelta(event.data.step, event.data.chunk.index, event.data.chunk.text);
+  } else if (event.type === 'assistant/message') {
+    const content = event.data?.message?.content;
+    accumulator.setCanonical(
+      event.data?.step,
+      textFromHarnessContent(content),
+      assistantMessageToolMeta(content),
+    );
   }
 }
 
 /** Keep answer text after the last tool boundary, shared by live and recovered replies. */
 export function accumulateFinalAssistantText(accumulator, event) {
   if (event.type === 'tool/call') {
-    accumulator.clear();
+    const step = event.data?.step;
+    if (Number.isSafeInteger(step)) accumulator.noteToolCall(step, event.data?.name, event.data?.arguments);
+    else accumulator.clear();
   } else if (event.type === 'assistant/chunk' && event.data?.chunk?.type === 'text-delta') {
     accumulator.appendDelta(event.data.step, event.data.chunk.index, event.data.chunk.text);
   } else if (event.type === 'assistant/message') {
     const content = event.data?.message?.content;
     const text = textFromHarnessContent(content);
+    const meta = assistantMessageToolMeta(content);
+    const step = event.data?.step;
     // Canonical tool messages can arrive before or after the separate call.
     // An explicitly empty final message must not revive an earlier preamble.
-    if (!text || content.some((part) => part?.type === 'tool-call')) accumulator.clear();
-    else accumulator.setCanonical(event.data.step, text);
+    if (!text && !meta.hasToolCall) {
+      accumulator.clear();
+      return;
+    }
+    if (!Number.isSafeInteger(step)) {
+      if (meta.hasToolCall || !text) accumulator.clear();
+      else accumulator.setCanonical(step, text);
+      return;
+    }
+    accumulator.setCanonical(step, text, meta);
   }
 }
 
@@ -663,6 +835,8 @@ export class HarnessReplyTracker {
   #hasToolActivity = false;
   #toolNames = new Map();
   #lastToolName = null;
+  #silentToolCallIds = new Set();
+  #lastSilentTool = false;
   #transientSeqs = new Set();
   #pendingReasoning = new Map();
   #pendingReasoningChars = 0;
@@ -693,7 +867,7 @@ export class HarnessReplyTracker {
   }
 
   get finalAnswer() {
-    return this.#finalAssistantText ? this.#finalAssistantText.text : this.answer;
+    return this.#finalAssistantText ? this.#finalAssistantText.finalText : this.answer;
   }
 
   get hasToolActivity() {
@@ -854,14 +1028,20 @@ export class HarnessReplyTracker {
       if (event.type === 'assistant/message') {
         const text = assistantMessageText(event);
         const step = Number.isSafeInteger(event.data?.step) ? event.data.step : null;
-        this.#assistantText.setCanonical(step, text);
+        const meta = assistantMessageToolMeta(event.data?.message?.content);
+        this.#assistantText.setCanonical(step, text, meta);
+        // 协议收尾步（turn_status(done) 之后的纯复述/自检文字）不进入
+        // 分步消息与流式预览，避免聊天里多出最后一条无意义回复。
+        const closing = step !== null && this.#assistantText.isClosingStep(step);
         // canonical 定稿且非空时按 step 透出，供分步推送消费方使用；
         // 先于 commitText 透出，保持 text 更新作为批次末尾的既有语义。
-        if (text) {
+        if (text && !closing) {
           pushUpdate({
             type: 'assistant-message',
             step,
             text: guardAssistantText(text),
+            ...(meta.hasToolCall ? { hasToolCall: true } : {}),
+            ...(meta.turnStatus ? { turnStatus: meta.turnStatus } : {}),
             ...(live ? { turn: this.#targetTurn } : {}),
           });
         }
@@ -878,9 +1058,21 @@ export class HarnessReplyTracker {
       }
 
       if (event.type === 'tool/call') {
-        const name = nonEmptyText(event.data?.name) ?? t('工具');
+        const rawName = nonEmptyText(event.data?.name);
+        const name = rawName ?? t('工具');
         const callId = nonEmptyText(event.data?.callId)
           ?? nonEmptyText(event.data?.subCallId);
+        const turnStatus = rawName === 'turn_status'
+          ? turnStatusOfArguments(event.data?.arguments)
+          : null;
+        if (Number.isSafeInteger(event.data?.step)) {
+          this.#assistantText.noteToolCall(event.data.step, rawName, event.data?.arguments);
+        }
+        // turn_status(done) 是协议声明而不是用户步骤：不把工具进度或
+        // 其结果状态推成一条「正在使用…/正在整理结果…」消息。
+        const silent = rawName === 'turn_status' && turnStatus === 'done';
+        this.#lastSilentTool = silent;
+        if (silent && callId) this.#silentToolCallIds.add(callId);
         if (callId) this.#toolNames.set(callId, name);
         this.#lastToolName = name;
         let argsText = null;
@@ -895,15 +1087,23 @@ export class HarnessReplyTracker {
             }
           }
         }
-        pushUpdate({
-          type: 'tool',
-          name,
-          ...(argsText ? { arguments: argsText } : {}),
-          ...(callId ? { callId } : {}),
-          ...(live ? { turn: this.#targetTurn } : {}),
-        });
+        if (!silent) {
+          pushUpdate({
+            type: 'tool',
+            name,
+            ...(argsText ? { arguments: argsText } : {}),
+            ...(callId ? { callId } : {}),
+            ...(turnStatus ? { turnStatus } : {}),
+            ...(live ? { turn: this.#targetTurn } : {}),
+          });
+        }
       } else if (event.type === 'tool/result') {
         const callId = toolResultCallId(event.data);
+        const silent = (callId && this.#silentToolCallIds.has(callId))
+          || (!callId && this.#lastSilentTool);
+        if (callId) this.#silentToolCallIds.delete(callId);
+        if (!callId) this.#lastSilentTool = false;
+        if (silent) continue;
         const toolName = (callId ? this.#toolNames.get(callId) : null)
           ?? this.#lastToolName;
         const error = toolResultErrorText(event.data?.error);

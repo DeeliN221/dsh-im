@@ -131,6 +131,7 @@ test('classifyTurnInput splits IM, Web, and internal turns by their first input'
   assert.equal(classifyTurnInput({ kind: 'user-question-reply' }), 'internal');
   assert.equal(classifyTurnInput({ kind: 'subagent-settled', form: 'notice' }), 'internal');
   assert.equal(classifyTurnInput({ kind: 'notice', form: 'notice' }), 'internal');
+  assert.equal(classifyTurnInput({ kind: 'turn-guard', round: 1 }), 'internal');
   assert.equal(classifyTurnInput({ kind: 'future-kind' }), 'internal');
   // A notice stays internal even if it borrows the `user` kind.
   assert.equal(classifyTurnInput({ kind: 'user', form: 'notice' }), 'internal');
@@ -814,4 +815,116 @@ test('a mirrored user input never waits for a card receipt', async (t) => {
   // final answer is owned by the card.
   assert.deepEqual(sends.map((entry) => entry.text), ['👤\n\ndesktop input']);
   assert.deepEqual(rendered.map((entry) => entry.text), ['answer']);
+});
+
+test('a turn-guard self-check round delivers nothing into the chat', async () => {
+  const sends = [];
+  const coordinator = createSessionSyncCoordinator({
+    deliveryService: deliveryService(sends),
+    loadSettings: settings({ deliverModelAnswers: true, modelIcon: '🤖' }),
+  });
+  void coordinator.enqueue('session-guard', turnStart());
+  void coordinator.enqueue('session-guard', userMessage(
+    '<turn_guard>\n任务自检（第 1/3 轮）',
+    { kind: 'turn-guard', round: 1 },
+  ));
+  void coordinator.enqueue('session-guard', assistantMessage(0, '没问题，已收尾。'));
+  void coordinator.enqueue('session-guard', turnEnd());
+  await coordinator.whenIdle();
+  coordinator.close();
+
+  assert.deepEqual(sends, []);
+});
+
+test('a turn-guard round that also received human input stays deliverable', async () => {
+  const sends = [];
+  const coordinator = createSessionSyncCoordinator({
+    deliveryService: deliveryService(sends),
+    loadSettings: settings({ mirrorUserInput: true, deliverModelAnswers: true, inputIcon: '👤', modelIcon: '🤖' }),
+  });
+  void coordinator.enqueue('session-guard-human', turnStart());
+  void coordinator.enqueue('session-guard-human', userMessage(
+    '<turn_guard>\n任务自检（第 1/3 轮）',
+    { kind: 'turn-guard', round: 1 },
+  ));
+  void coordinator.enqueue('session-guard-human', userMessage('请按新方案改'));
+  void coordinator.enqueue('session-guard-human', assistantMessage(0, '已按新方案修改。'));
+  void coordinator.enqueue('session-guard-human', turnEnd());
+  await coordinator.whenIdle();
+  coordinator.close();
+
+  assert.deepEqual(sends.map((entry) => entry.text), [
+    '👤\n\n请按新方案改',
+    '🤖\n\n已按新方案修改。',
+  ]);
+});
+
+test('the chat answer drops the closing restatement after turn_status(done)', async () => {
+  const sends = [];
+  const coordinator = createSessionSyncCoordinator({
+    deliveryService: deliveryService(sends),
+    loadSettings: settings({ deliverModelAnswers: true, modelIcon: '' }),
+  });
+  void coordinator.enqueue('session-closing', turnStart());
+  void coordinator.enqueue('session-closing', userMessage('what happened?', { kind: 'schedule' }));
+  void coordinator.enqueue('session-closing', {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        content: [
+          { type: 'text', text: '真实答复：流程已恢复。' },
+          { type: 'tool-call', id: 'c1', name: 'turn_status', arguments: '{"status":"done"}' },
+        ],
+      },
+    },
+  });
+  void coordinator.enqueue('session-closing', {
+    type: 'tool/call',
+    surfaceOp: 'append',
+    data: { turn: 1, step: 1, name: 'turn_status', callId: 'c1', arguments: '{"status":"done"}' },
+  });
+  void coordinator.enqueue('session-closing', assistantMessage(2, '已收尾。'));
+  void coordinator.enqueue('session-closing', turnEnd());
+  await coordinator.whenIdle();
+  coordinator.close();
+
+  assert.deepEqual(sends.map((entry) => entry.text), ['真实答复：流程已恢复。']);
+});
+
+test('a blocked reply and its justification are both delivered', async () => {
+  const sends = [];
+  const coordinator = createSessionSyncCoordinator({
+    deliveryService: deliveryService(sends),
+    loadSettings: settings({ deliverModelAnswers: true, modelIcon: '' }),
+  });
+  void coordinator.enqueue('session-blocked', turnStart());
+  void coordinator.enqueue('session-blocked', userMessage('delete it', { kind: 'schedule' }));
+  void coordinator.enqueue('session-blocked', {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        content: [
+          { type: 'text', text: '需要你批准删除操作。' },
+          { type: 'tool-call', id: 'c1', name: 'turn_status', arguments: '{"status":"blocked"}' },
+        ],
+      },
+    },
+  });
+  void coordinator.enqueue('session-blocked', {
+    type: 'tool/call',
+    surfaceOp: 'append',
+    data: { turn: 1, step: 1, name: 'turn_status', callId: 'c1', arguments: '{"status":"blocked"}' },
+  });
+  void coordinator.enqueue('session-blocked', assistantMessage(2, '请确认。'));
+  void coordinator.enqueue('session-blocked', turnEnd());
+  await coordinator.whenIdle();
+  coordinator.close();
+
+  assert.deepEqual(sends.map((entry) => entry.text), ['需要你批准删除操作。\n\n请确认。']);
 });
