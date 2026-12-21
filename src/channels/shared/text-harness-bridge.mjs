@@ -55,6 +55,7 @@ import {
 import {
   harnessAnswerForQuestion,
   harnessQuestionText,
+  trackSyncedQuestion,
   validHarnessQuestion,
 } from './harness-question.mjs';
 import { deliverOutboundArtifacts } from './semantic/artifact-delivery.mjs';
@@ -1137,6 +1138,7 @@ export class TextHarnessBridge {
     const text = controlTextOf(message);
     const batchSubmission = message.batchSubmission;
     let stream = null;
+    let streamFinished = false;
     let semanticStream = false;
     // Thinking streams accept the same delivery-block contract as semantic
     // streams: finish() must receive { text, format } so a markdown answer
@@ -1275,7 +1277,6 @@ export class TextHarnessBridge {
       await this.#bot.sendTyping?.(target).catch((error) => {
         this.#logger.warn?.(`[dsh-im:${this.#descriptor.key}] typing indicator failed:`, error);
       });
-      let streamFinished = false;
       if (this.#thinkingTraces && typeof this.#bot.openThinkingStream === 'function') {
         try {
           stream = await this.#bot.openThinkingStream(this.#turnDeliveryTarget(target, conversationKey));
@@ -1413,6 +1414,7 @@ export class TextHarnessBridge {
       // Marking the entry submitted first means a crash after this point reports
       // the message instead of replaying a turn the Harness may already own.
       await this.#markPendingSubmitted(conversationKey, messageId);
+      let presentingInteraction = null;
       const { sessionId, answer, artifacts = [] } = await askInWorkspaceSession({
         onNotice: (notice) => this.#bot.sendText(target, notice),
         deferredDelivery: () => ({ coordinator: this.#deferred, target: this.#descriptor.key === 'whatsapp' ? { jid: target.jid, selfChat: target.selfChat } : target }),
@@ -1438,6 +1440,11 @@ export class TextHarnessBridge {
           progressMode: thinkingMode ? 'all' : undefined,
           reasoning: thinkingMode,
           onUpdate: stream ? async (update) => {
+            // A multi-question interaction can present more prompts after the
+            // first one. Don't start a new Discord preview between them.
+            if (stream.beforeInteraction && (presentingInteraction
+              || this.#pendingInteractions.has(conversationKey)
+              || this.#approvals.hasPending(conversationKey))) return;
             if (thinkingMode) {
               // Only the 💭 and 🔧 lines are surfaced; status/text updates
               // and the assistant-message canonical text are not.
@@ -1467,17 +1474,30 @@ export class TextHarnessBridge {
               stopKeepalive();
               await stream.stopPreview();
             }
-            return this.#handleInteraction(interaction, {
+            const present = () => this.#handleInteraction(interaction, {
               key: conversationKey,
               actor: senderId,
               target,
               requiresMention: message.kind === 'group' && message.requiresMention !== false,
             });
+            if (typeof stream?.beforeInteraction !== 'function') return present();
+            presentingInteraction = stream.beforeInteraction(target).then(present);
+            try {
+              return await presentingInteraction;
+            } finally {
+              presentingInteraction = null;
+            }
           },
           onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
           files: message.files,
           images: message.images,
         },
+      }).finally(async () => {
+        // A Web decision or /stop can finish the turn while the channel
+        // is still posting. Keep the terminal message below that prompt.
+        if (presentingInteraction && !this.#signal?.aborted) {
+          await presentingInteraction.catch(() => undefined);
+        }
       });
       stopKeepalive();
       if (batchSubmission) {
@@ -1637,7 +1657,7 @@ export class TextHarnessBridge {
         const method = typeof stream?.fail === 'function'
           ? 'fail'
           : (typeof stream?.finish === 'function' ? 'finish' : null);
-        if (!method) return false;
+        if (!method || (method === 'finish' && streamFinished)) return false;
         try {
           const result = await stream[method](text);
           return method === 'fail'
@@ -2344,46 +2364,6 @@ export class TextHarnessBridge {
     }));
   }
 
-  #trackSyncedQuestion(pending, { signal, completion, validate, watchRoute }) {
-    const { key, interaction, interactionId, actor } = pending;
-    const current = () => this.#pendingInteractions.get(key) === pending;
-    const finish = () => current() && this.#clearPendingInteraction(key, interactionId);
-    // Withdrawing Telegram must leave the Web answerer and the enclosing turn alive.
-    const withdraw = () => {
-      if (!finish()) return;
-      void Promise.resolve().then(() => interaction.withdraw?.()).catch(() => {
-        this.#logger.warn?.(`[dsh-im:${this.#descriptor.key}] synced question withdrawal failed`);
-      });
-    };
-    const valid = async () => {
-      if (!current()) return false;
-      try {
-        await validate();
-        if (current() && !signal?.aborted && !this.#signal?.aborted
-          && evaluateInboundAccess(this.#accessPolicy, {
-            conversationType: 'direct', senderIds: [actor], isCommand: false,
-          }).allowed) return true;
-      } catch { /* A changed or unreadable route cannot receive another question. */ }
-      withdraw();
-      return false;
-    };
-    signal?.addEventListener('abort', finish, { once: true });
-    this.#signal?.addEventListener('abort', withdraw, { once: true });
-    if (completion) Promise.resolve(completion).then(finish, finish);
-    const unwatch = watchRoute?.(withdraw, valid);
-    return {
-      valid, withdraw,
-      async beforeDispatch() {
-        if (!await valid()) throw Object.assign(new Error('Question expired'), { code: 'interaction-not-pending' });
-      },
-      dispose: () => {
-        signal?.removeEventListener('abort', finish);
-        this.#signal?.removeEventListener('abort', withdraw);
-        unwatch?.();
-      },
-    };
-  }
-
   async #handleInteraction(interaction, {
     key,
     actor,
@@ -2502,7 +2482,14 @@ export class TextHarnessBridge {
     };
     this.#pendingInteractions.set(key, pending);
     this.#interactionKeys.set(interactionId, key);
-    if (sync) pending.sync = this.#trackSyncedQuestion(pending, sync);
+    if (sync) pending.sync = trackSyncedQuestion(interaction, sync, {
+      runtimeSignal: this.#signal, channel: this.#descriptor.key, logger: this.#logger,
+      current: () => this.#pendingInteractions.get(key) === pending,
+      clear: () => this.#clearPendingInteraction(key, interactionId),
+      canReceive: () => evaluateInboundAccess(this.#accessPolicy, {
+        conversationType: 'direct', senderIds: [actor], isCommand: false,
+      }).allowed,
+    });
     try {
       await this.#presentInteraction(pending);
     } catch (error) {

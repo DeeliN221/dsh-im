@@ -15,3 +15,4 @@ Each row is added by the commit that landed that sync, so the local landing comm
 | 上游版本 Upstream | 合并 sha Merge | 日期 Date | 门禁结果 Gates |
 |---|---|---|---|
 | 5.14.0 | `88a27c00`（基点 merge base `ab17e1c9`） | 2026-12-14 | `npm ci` ✅（上游锁文件）· `npm run build` ✅ 两次连编 sha256 一致 · `node scripts/verify-package.mjs` ✅ · `npm test` ❌ 27 例失败，对基线 30 例零新增（属已批准的既有红门禁） |
+| 5.14.1 | `608e46cf`（基点 merge base `88a27c00`） | 2026-12-21 | `npm ci` ✅（上游锁文件）· `npm run build` ✅ 两次连编 sha256 一致 · `node scripts/verify-package.mjs` ✅ · `npm test` ❌ 5703 项中 21 例失败、5 取消、1 跳过，对基线 23 例零新增（属已批准的既有红门禁）；#718 新用例在夹具中显式使用 `queue`，适配本地默认值 |

@@ -2305,6 +2305,68 @@ test(`QQ presents FIFO approvals and consumes exact decisions (${group ? 'all gr
 });
 }
 
+test('QQ only accepts a button for its original visible approval, conversation and actor', async () => {
+  const fixture = stateFixture([['group:team', 'session-approval']]);
+  const cards = [];
+  const replies = [];
+  const decisions = [];
+  const prompts = [];
+  const ready = deferred();
+  const done = deferred();
+  const bridge = new QqHarnessBridge({
+    bot: {
+      send: async (payload) => { if (payload.keyboard) cards.push(payload); },
+      sendText: async (_target, text) => replies.push(text),
+    },
+    ownerUserOpenid: '*',
+    state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (sessionId, text, options) => {
+        prompts.push(text);
+        for (const id of ['first', 'second']) {
+          await options.onInteraction({
+            kind: 'approval', sessionId, interactionId: id, rpcId: id,
+            payload: { type: 'approval/requested', sessionId, approvalId: id, callId: id, toolName: 'test' },
+            toolCall: { callId: id, name: 'test', arguments: { target: id } },
+            respond: async ({ value }) => { decisions.push([value.approvalId, value.outcome]); },
+          });
+        }
+        ready.resolve(options);
+        await done.promise;
+        return '完成';
+      },
+    },
+  });
+  const post = (messageId, content, extra = {}) => bridge.accept(message({
+    kind: 'group', rawEventType: 'GROUP_MESSAGE_CREATE', groupOpenid: 'team',
+    replyTarget: { scope: 'group', targetId: 'team', msgId: messageId },
+    mentions: [{ is_you: true, id: 'self' }], messageId, content, ...extra,
+  }));
+  const turn = post('start', '开始');
+  const options = await ready.promise;
+  const action = (index, button) => cards[index].keyboard.content.rows[0].buttons[button].action.data;
+  assert.equal(cards.length, 1);
+  const old = action(0, 0);
+  await options.onInteractionResolved({ kind: 'approval', interactionId: 'first', outcome: 'rejected' });
+  assert.equal(cards.length, 2);
+  await post('stale', old);
+  assert.deepEqual(decisions, [], 'a resolved card must never authorize the next operation');
+  assert.notEqual(old, action(1, 0));
+  await post('other-user', action(1, 0), { senderId: 'another-user' });
+  await post('other-group', action(1, 0), { groupOpenid: 'another-group' });
+  await post('no-mention', action(1, 0), { mentions: [] });
+  assert.deepEqual(decisions, []);
+  await Promise.all([post('current', action(1, 1)), post('repeat', action(1, 1))]);
+  assert.deepEqual(decisions, [['second', 'rejected']]);
+  done.resolve();
+  await turn;
+  await post('already-done', action(1, 0));
+  assert.deepEqual(prompts, ['开始']);
+  assert.deepEqual(decisions, [['second', 'rejected']]);
+  assert.match(replies.at(-1), /已处理/);
+});
+
 test('QQ deduplicates question replays, cancels orphan questions, and keeps approvals fail-closed', async () => {
   const fixture = stateFixture();
   const sent = [];
@@ -2422,7 +2484,7 @@ test('QQ deduplicates question replays, cancels orphan questions, and keeps appr
   assert.equal(sent.at(-1).text, '交互恢复完成');
 });
 
-test('QQ keeps a queued prompt separate while a failed interaction answer is retried', async () => {
+test('QQ asks the sender to retry overlapping text instead of queuing it as a new prompt', async () => {
   const fixture = stateFixture([['c2c:owner-openid', 'session-submit-retry']]);
   const sent = [];
   const asked = [];
@@ -2479,16 +2541,15 @@ test('QQ keeps a queued prompt separate while a failed interaction answer is ret
   }));
   await firstSubmitStarted.promise;
 
-  let nextSettled = false;
-  const next = bridge.accept(message({
+  await bridge.accept(message({
     messageId: 'retry-next',
-    content: '排队的下一个问题',
+    content: '第一次答案',
     replyTarget: { scope: 'c2c', targetId: 'owner-openid', msgId: 'retry-next' },
-  })).finally(() => { nextSettled = true; });
+  }));
+  assert.match(sent.at(-1).text, /正在提交.*未排队/);
   releaseFirstSubmit.resolve();
   await firstAnswer;
   await eventually(() => sent.some(({ text }) => text.includes('回答提交失败')));
-  assert.equal(nextSettled, false);
   assert.deepEqual(asked, ['启动可重试交互']);
 
   await Promise.all([
@@ -2498,9 +2559,9 @@ test('QQ keeps a queued prompt separate while a failed interaction answer is ret
       replyTarget: { scope: 'c2c', targetId: 'owner-openid', msgId: 'retry-second-answer' },
     })),
     first,
-    next,
   ]);
-
+  assert.deepEqual(asked, ['启动可重试交互']);
+  await bridge.accept(message({ messageId: 'next-task', content: '排队的下一个问题' }));
   assert.deepEqual(submittedAnswers, ['第一次答案', '重试后的答案']);
   assert.deepEqual(asked, ['启动可重试交互', '排队的下一个问题']);
   assert.deepEqual(sent.slice(-2).map(({ text }) => text), ['第一轮完成', '第二轮完成']);
@@ -2576,6 +2637,9 @@ test('QQ discards an already-claimed answer when the interaction resolves elsewh
   releaseAnswerMark.resolve();
 
   await Promise.all([answer, first, later]);
+  assert.deepEqual(asked, ['启动外部解决竞态']);
+  assert.equal(sent.some(({ text }) => text.includes('未排队')), true);
+  await bridge.accept(message({ messageId: 'resolved-retry', content: '后来的普通问题' }));
   assert.deepEqual(asked, ['启动外部解决竞态', '后来的普通问题']);
   assert.equal(asked.includes('原本的问题答案'), false);
   assert.equal(sent.some(({ text }) => text.includes('已在其他客户端处理')), true);

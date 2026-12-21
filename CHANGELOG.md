@@ -6,6 +6,11 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+### Added / 新增
+
+- Slack 的机器人/应用消息白名单新增「免 @ 白名单」：命中频道与发送者白名单的机器人消息，只有发送者同时列入免 @ 白名单时才不需要 @ 本机器人即可触发；该列表必须是机器人/应用白名单的子集，留空保持原有必须 @ 的行为。
+  Slack's bot/app message whitelist gains an explicit no-mention list: an admitted bot message triggers without a mention only when its sender is also listed there. The list must be a subset of the bot/app whitelist, and an empty list keeps the original mention requirement.
+
 ### Changed / 变更
 
 - 微信把一次发送拆成多条消息时（微信每条消息只能带一种内容：图片一条、文字一条），在 `inboundMergeWindowMs`（默认 800 毫秒）窗口内合并成一段 prompt、只回答一次；窗口按最后一条消息重新计时。命令、带引用的消息、交互答复不参与合并；合并后的消息沿用最后一条的回复通道。窗口设为 0 可关闭。
@@ -22,8 +27,20 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Fixed / 修复
 
+- 飞书私聊表单将密钥保存到 DSH 时，仅允许发起请求的 Bot 使用，保存成功后会正确更新原卡片。已有密钥的授权请求会提示前往 DSH 确认。会话切换后，旧会话的密钥请求不会发到新会话。（#716）
+  Feishu private forms now save vault secrets for the requesting Bot only and show a successful save on the original card. Requests to use existing secrets direct you to DSH for approval. Pending secret requests stay in their original session. (#716)
+- QQ 私聊可用文字回答已同步的桌面端或自动续跑提问。无法同步时，机器人会提示到桌面端回答，避免把答案排成新任务。等待回答时，`/status`、`/help`、`/compact` 和 `/new` 会立即反馈执行结果或忙碌状态。（#718）
+  QQ private chats accept text answers to synced desktop and automatic goal questions. If the question is unavailable in QQ, the bot directs you to the desktop instead of queuing your answer as a new task. While a question is pending, `/status`, `/help`, `/compact` and `/new` respond immediately with a result or a busy notice.
+
 - 忙碌时的追问不再回复「已排队，等待前序消息处理。」：排队的消息安静入队，等当前回合结束后按顺序处理。此前只要机器人还在跑（尤其是回答已发出、宿主仍在自动自检续轮的窗口），后续追问都会先收到一条排队回执，看起来像被拒绝；回执本身也不改变处理顺序，因此不再发送。
   A follow-up sent while the bot is busy is no longer answered with the “queued, waiting for the preceding message” receipt: queued messages wait silently and run in order once the current turn ends. The receipt fired whenever the bot was still working — most visibly while the Host kept self-checking after the visible answer — and made a normal follow-up look rejected; it never changed the processing order, so it is no longer sent.
+
+## [5.14.1-zzl.1] - 2026-12-21
+
+### Changed / 变更
+
+- 同步上游 `xmanrui/dsh-im` 至 `5.14.1`（`608e46cf`，20 个提交，合并基点 `88a27c00`）。本地改动保留：许可证 `LICENSE-MITNC`、版本后缀 `-zzl.N`、忙碌默认 `steer`、`inboundMergeWindowMs`、`model-nativity`、`steerMedia` 与 `waitingForTurn`。上游 #718 新增用例在测试夹具中显式使用 `queue` 模式完成适配；这是本地默认值与上游新用例的适配，不是改上游行为。`npm test` 共 5703 项：5676 通过、21 失败、5 取消、1 跳过；失败数较基线 23 减少 2（QR 编码用例及其测试文件恢复通过），零新增。
+  Synced upstream `xmanrui/dsh-im` to `5.14.1` (`608e46cf`, 20 commits, merge base `88a27c00`). Local changes are kept: the `LICENSE-MITNC` license, the `-zzl.N` version suffix, the `steer` busy default, `inboundMergeWindowMs`, `model-nativity`, `steerMedia` and `waitingForTurn`. The new upstream #718 cases set the `queue` mode explicitly in their fixture; this adapts the local default to the new upstream tests and does not change upstream behavior. `npm test` runs 5703 tests: 5676 pass, 21 fail, 5 cancelled, 1 skipped; failures are 2 fewer than the baseline of 23 (the QR encoding test and its test file recover), with zero new failures.
 
 ## [5.14.0-zzl.1] - 2026-12-14
 
@@ -31,6 +48,15 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 - 同步上游 `xmanrui/dsh-im` 至 `5.14.0`（`88a27c00`，66 个提交，合并基点 `ab17e1c9`），把上游 5.13.0、5.13.1、5.14.0 三个版本一并纳入。本地改动全部保留：微信多消息合并窗口 `inboundMergeWindowMs`、`model-nativity` 原生模型全链路（机器人工作区存储／宿主客户端／模型命令）、Discord、钉钉、Telegram 三处运行时 `steer` 兜底、`steerMedia` 与 `waitingForTurn`。渠道图标选择采用上游 #619 的等价实现，本地那份 16 行副本作废。合并后测试失败 27 例，全部是合并前既有失败（`2532288a` 基线 30 例），零新增，且合并顺带修好 3 例；这批失败根因是 2026-12-08～12-11 的忙碌/队列与原生模型重写，与本次上游同步无因果。
   Synced upstream `xmanrui/dsh-im` to `5.14.0` (`88a27c00`, 66 commits, merge base `ab17e1c9`), folding in upstream 5.13.0, 5.13.1 and 5.14.0. Every local change is preserved: the Weixin multi-message merge window `inboundMergeWindowMs`, the full `model-nativity` native-model chain (bot workspace store, host client, model command), the runtime `steer` fallbacks on Discord, DingTalk and Telegram, and `steerMedia` with `waitingForTurn`. Channel-logo selection now uses upstream #619's equivalent implementation, retiring the local 16-line copy. The suite reports 27 failures afterwards, all of them pre-existing (the `2532288a` baseline had 30) — zero new failures, and the merge fixed 3 along the way; they trace back to the 2026-12-08 to 12-11 busy/queue and native-model rewrite, not to this sync.
+
+## [5.14.1] - 2026-12-15
+
+### Fixed / 修复
+
+- Discord 在提问或审批结束后会在交互消息下方显示后续进度和完整回答。长回答的首段和续段按顺序显示，普通对话仍在原消息中更新。（#682、#638）
+  Discord now shows progress and the complete reply below the last question or approval. Long replies appear in order from the first chunk onward. Other conversations still update the original message in place.
+- Discord 分段发送长回答时，若后续消息发送失败，已送达的内容不会重复发送。
+  If a later part of a Discord reply fails to send, the bot no longer repeats the parts already delivered.
 
 ## [5.14.0] - 2026-12-13
 
@@ -2428,7 +2454,8 @@ Thanks to [@Dong09](https://github.com/Dong09) for the Matrix conversation-conte
 - 改进 npm 发布包结构，保留 CLI 入口并避免安装脚本拦截。
   Improved npm package contents to preserve the CLI entry point and avoid install-script blocking.
 
-[Unreleased]: https://github.com/xmanrui/dsh-im/compare/v5.14.0...HEAD
+[Unreleased]: https://github.com/xmanrui/dsh-im/compare/v5.14.1...HEAD
+[5.14.1]: https://github.com/xmanrui/dsh-im/compare/v5.14.0...v5.14.1
 [5.14.0]: https://github.com/xmanrui/dsh-im/compare/v5.13.1...v5.14.0
 [5.13.1]: https://github.com/xmanrui/dsh-im/compare/v5.13.0...v5.13.1
 [5.13.0]: https://github.com/xmanrui/dsh-im/compare/v5.12.0...v5.13.0
